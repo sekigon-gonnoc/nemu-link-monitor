@@ -47,6 +47,9 @@ npm run tauri -- dev -- -- --mock --show --studio-startup-log
 npm run check
 npm run build
 
+# 現在のRustホスト向けに、配布アプリへ含まれる依存だけを再生成
+npm run licenses
+
 # Rustのテスト
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 
@@ -113,7 +116,7 @@ HIDはFeature GETのみを使用します。MonitorのRSSI取得は読み取り�
 3. `v<バージョン>` タグを作成してpushします。GitHub ActionsがWindows x64、macOS Intel/Apple Silicon、Linux x64の成果物をビルドし、署名付きDraft Releaseを作成します。
 4. Draft Releaseの各OS向け成果物、署名ファイル、`latest.json` を確認してからGitHub上で公開します。公開後、設定画面の更新確認と更新インストールを確認します。
 
-リリース前にREADMEの機能・対応OS・インストール説明と、このガイドのビルド条件が実装およびWorkflowに一致することを確認してください。ライセンスはリポジトリの[LICENSE](LICENSE)を正とし、アプリ設定画面から全文を表示できます。
+リリース前にREADMEの機能・対応OS・インストール説明と、このガイドのビルド条件が実装およびWorkflowに一致することを確認してください。ライセンスはリポジトリの[LICENSE](LICENSE)を正とし、アプリ設定画面から本体と実際の配布アプリに含まれる依存ライブラリのライセンスを表示できます。依存ライセンス一覧はTauriのパッケージビルド時に対象OS向けに生成し、npmのproduction依存とCargoの通常依存だけを含めます。npm/Cargoの開発依存、Cargoのbuild/dev依存とproc-macroは含めません。
 
 公開配布でWindows署名を有効にする場合は[TauriのWindows署名手順](https://v2.tauri.app/distribute/sign/windows/)を設定します。macOS配布にはDeveloper ID署名とnotarizationが必要です。[macOS署名手順](https://v2.tauri.app/distribute/sign/macos/)を参照してください。
 

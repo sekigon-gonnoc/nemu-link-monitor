@@ -65,4 +65,4 @@ sudo udevadm control --reload-rules
 
 ## ライセンス
 
-nemu-link MonitorはMIT Licenseで公開しています。ライセンス全文は[LICENSE](LICENSE)を参照してください。アプリの設定画面からもMIT Licenseを表示できます。
+nemu-link MonitorはMIT Licenseで公開しています。アプリの設定画面では、本体のMIT Licenseに加えて、依存ライブラリごとのライセンス表記と同梱されているライセンス本文を確認できます。

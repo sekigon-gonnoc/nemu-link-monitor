@@ -26,6 +26,9 @@
   let savingUpdatePreference = $state(false);
   let updatePreferenceError = $state('');
   let clearHistoryError = $state('');
+  let thirdPartyLicenses = $state('');
+  let loadingLicenses = $state(false);
+  let licenseLoadError = $state('');
   let clearDialog: HTMLDialogElement;
   let licenseDialog: HTMLDialogElement;
   let t = $derived(translate(settings.language));
@@ -134,6 +137,21 @@
       clearHistoryError = String(error);
     } finally {
       clearingHistory = false;
+    }
+  }
+
+  async function openLicenses() {
+    licenseDialog.showModal();
+    if (thirdPartyLicenses || loadingLicenses) return;
+    loadingLicenses = true;
+    licenseLoadError = '';
+    try {
+      const module = await import('./third-party-licenses.txt?raw');
+      thirdPartyLicenses = module.default;
+    } catch (error) {
+      licenseLoadError = String(error);
+    } finally {
+      loadingLicenses = false;
     }
   }
 </script>
@@ -260,11 +278,22 @@
 <section class="panel settings">
   <div class="section-heading">
     <h2>{t('ライセンス', 'License')}</h2>
-    <button type="button" onclick={() => licenseDialog.showModal()}>{t('MIT Licenseを表示', 'View MIT License')}</button>
+    <button type="button" onclick={openLicenses}>{t('ライセンスを表示', 'View licenses')}</button>
   </div>
   <dialog bind:this={licenseDialog} class="license-dialog">
-    <h2>MIT License</h2>
-    <pre>{licenseText}</pre>
+    <div class="license-content">
+      <h2>nemu-link Monitor</h2>
+      <h3>MIT License</h3>
+      <pre>{licenseText}</pre>
+      <h2>{t('依存ライブラリのライセンス', 'Third-party licenses')}</h2>
+      {#if loadingLicenses}
+        <p role="status">{t('読み込み中…', 'Loading…')}</p>
+      {:else if licenseLoadError}
+        <p role="alert">{t('依存ライセンスを読み込めませんでした。', 'Could not load dependency licenses.')}: {licenseLoadError}</p>
+      {:else}
+        <pre>{thirdPartyLicenses}</pre>
+      {/if}
+    </div>
     <div class="dialog-actions"><button type="button" onclick={() => licenseDialog.close()}>{t('閉じる', 'Close')}</button></div>
   </dialog>
 </section>
@@ -279,10 +308,12 @@
   dialog::backdrop { background: rgb(0 0 0 / 45%); }
   dialog h2 { margin-bottom: 12px; }
   dialog p { color: var(--muted); line-height: 1.5; }
-  .license-dialog { max-height: min(80vh, 720px); }
-  .license-dialog pre { overflow: auto; white-space: pre-wrap; font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .license-dialog:not([open]) { display: none; }
+  .license-dialog[open] { display: flex; flex-direction: column; box-sizing: border-box; max-height: min(80vh, 720px); overflow: hidden; }
+  .license-content { flex: 1 1 auto; min-height: 0; overflow: auto; }
+  .license-content pre { white-space: pre-wrap; font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
   dialog .clear-error { color: var(--low); margin-top: 12px; }
-  .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+  .dialog-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; gap: 10px; margin-top: 12px; }
   fieldset { margin: 0; padding: 0; border: 0; }
   .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; border-bottom: 1px solid var(--line); }
   .setting input[type="text"], .setting select { width: min(205px, 48%); }
