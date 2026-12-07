@@ -111,9 +111,9 @@ HIDはFeature GETのみを使用します。MonitorのRSSI取得は読み取り�
 
 ### リリース手順
 
-1. `package.json` と `src-tauri/tauri.conf.json` のバージョンを同じ値に更新し、変更をコミットします。
+1. 必要な変更をコミットします。リリースWorkflowがタグから `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` と各ロックファイルのバージョンを自動設定します。
 2. `npm ci`、`npm run check`、`npm run build`、`cargo test --manifest-path src-tauri/Cargo.toml --locked` を実行します。
-3. `v<バージョン>` タグを作成してpushします。GitHub ActionsがWindows x64、macOS Intel/Apple Silicon、Linux x64の成果物をビルドし、署名付きDraft Releaseを作成します。
+3. `v<バージョン>` タグをpushします。GitHub ActionsがWindows x64、macOS Intel/Apple Silicon、Linux x64の成果物をビルドし、署名付きDraft Releaseを作成します。
 4. Draft Releaseの各OS向け成果物、署名ファイル、`latest.json` を確認してからGitHub上で公開します。公開後、設定画面の更新確認と更新インストールを確認します。
 
 リリース前にREADMEの機能・対応OS・インストール説明と、このガイドのビルド条件が実装およびWorkflowに一致することを確認してください。ライセンスはリポジトリの[LICENSE](LICENSE)を正とし、アプリ設定画面から本体と実際の配布アプリに含まれる依存ライブラリのライセンスを表示できます。依存ライセンス一覧はTauriのパッケージビルド時に対象OS向けに生成し、npmのproduction依存とCargoの通常依存だけを含めます。npm/Cargoの開発依存、Cargoのbuild/dev依存とproc-macroは含めません。
