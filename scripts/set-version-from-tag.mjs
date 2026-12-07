@@ -40,14 +40,24 @@ writeFileSync(cargoTomlPath, nextCargoToml);
 const cargoLockPath = join(root, 'src-tauri', 'Cargo.lock');
 const cargoLock = readFileSync(cargoLockPath, 'utf8');
 let found = 0;
-const nextCargoLock = cargoLock.replace(
-  /(^\[\[package\]\]\n(?:(?!^\[\[package\]\]).)*?^name = "nemu-link-monitor"\n^version = ")[^"]+("\s*$)/m,
-  (_match, before, after) => {
-    found += 1;
-    return `${before}${version}${after}`;
-  },
-);
+const lineEnding = cargoLock.match(/\r\n|\n|\r/)?.[0] ?? '\n';
+const cargoLockLines = cargoLock.split(/\r\n|\n|\r/);
+for (let start = 0; start < cargoLockLines.length; start += 1) {
+  if (cargoLockLines[start].trim() !== '[[package]]') continue;
+  let end = start + 1;
+  while (end < cargoLockLines.length && cargoLockLines[end].trim() !== '[[package]]') end += 1;
+  const nameIndex = cargoLockLines.findIndex(
+    (line, index) => index > start && index < end && line === 'name = "nemu-link-monitor"',
+  );
+  if (nameIndex === -1) continue;
+  const versionIndex = cargoLockLines.findIndex(
+    (line, index) => index > nameIndex && index < end && /^version = ".*"$/.test(line),
+  );
+  if (versionIndex === -1) continue;
+  cargoLockLines[versionIndex] = `version = "${version}"`;
+  found += 1;
+}
 if (found !== 1) throw new Error(`Expected one nemu-link-monitor Cargo.lock entry, found ${found}`);
-writeFileSync(cargoLockPath, nextCargoLock);
+writeFileSync(cargoLockPath, cargoLockLines.join(lineEnding));
 
 console.log(`Set npm, Cargo, and Tauri package versions to ${version} from tag ${tag}`);
