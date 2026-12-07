@@ -32,11 +32,9 @@ writeJson('src-tauri/tauri.conf.json', tauriConfig);
 
 const cargoTomlPath = join(root, 'src-tauri', 'Cargo.toml');
 const cargoToml = readFileSync(cargoTomlPath, 'utf8');
-const nextCargoToml = cargoToml.replace(
-  /(^\[package\][\s\S]*?^version\s*=\s*")[^"]+("\s*$)/m,
-  `$1${version}$2`,
-);
-if (nextCargoToml === cargoToml) throw new Error('Could not update the Cargo.toml package version');
+const cargoTomlVersion = /(^\[package\][\s\S]*?^version\s*=\s*")[^"]+("\s*$)/m;
+if (!cargoTomlVersion.test(cargoToml)) throw new Error('Could not find the Cargo.toml package version');
+const nextCargoToml = cargoToml.replace(cargoTomlVersion, `$1${version}$2`);
 writeFileSync(cargoTomlPath, nextCargoToml);
 
 const cargoLockPath = join(root, 'src-tauri', 'Cargo.lock');
