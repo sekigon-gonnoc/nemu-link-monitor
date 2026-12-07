@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "nemu-link Monitor",
+  "version": "0.1.0",
+  "identifier": "jp.sekigon.nemu-link-monitor",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Monitor nemu-link keyboard battery and radio status",
+    "icon": [
+      "icons/32.png",
+      "icons/128.png",
+      "icons/256.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhFNDVBNDJFNTAyQUNDRjMKUldUenpDcFFMcVJGanRRYWp5NG93VnZ2UW1KMmVNelR6R1kvcjJhWnp1SERiQUgxQ3Q5WHAvcnYK",
+      "endpoints": [
+        "https://github.com/sekigon-gonnoc/nemu-link-monitor/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

@@ -1,0 +1,125 @@
+use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_store::StoreExt as _;
+
+const STORE: &str = "settings.json";
+const KEY: &str = "preferences";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Language {
+    #[default]
+    Ja,
+    En,
+}
+
+impl Language {
+    pub fn text(self, ja: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::Ja => ja,
+            Self::En => en,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn native(self) -> Option<tauri::Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(tauri::Theme::Light),
+            Self::Dark => Some(tauri::Theme::Dark),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Preferences {
+    pub autostart: bool,
+    pub notifications: bool,
+    pub swap_sides: bool,
+    pub low_threshold: u8,
+    pub theme: Theme,
+    pub language: Language,
+    pub studio_rssi: bool,
+    pub studio_port: String,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            notifications: true,
+            swap_sides: false,
+            low_threshold: 20,
+            theme: Theme::System,
+            language: Language::Ja,
+            studio_rssi: true,
+            studio_port: String::new(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn load(app: &AppHandle) -> Self {
+        let mut settings: Self = app
+            .store_builder(STORE)
+            .disable_auto_save()
+            .build()
+            .ok()
+            .and_then(|store| store.get(KEY))
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        settings.low_threshold = settings.low_threshold.clamp(1, 100);
+        if let Ok(enabled) = app.autolaunch().is_enabled() {
+            settings.autostart = enabled;
+        }
+        settings
+    }
+
+    pub fn save(&mut self, app: &AppHandle, previous: &Self) -> Result<(), String> {
+        if !(1..=100).contains(&self.low_threshold) {
+            return Err("Battery threshold must be between 1 and 100".into());
+        }
+        self.studio_port = self.studio_port.trim().to_owned();
+        let store = app
+            .store_builder(STORE)
+            .disable_auto_save()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let previous_value = serde_json::to_value(previous).map_err(|error| error.to_string())?;
+        let value = serde_json::to_value(&*self).map_err(|error| error.to_string())?;
+        let changed_autostart = self.autostart != previous.autostart;
+        let autolaunch = app.autolaunch();
+        let set_autostart = |enabled| {
+            if enabled {
+                autolaunch.enable()
+            } else {
+                autolaunch.disable()
+            }
+        };
+        if changed_autostart {
+            set_autostart(self.autostart).map_err(|error| error.to_string())?;
+        }
+        store.set(KEY, value);
+        if let Err(error) = store.save() {
+            store.set(KEY, previous_value);
+            if changed_autostart {
+                set_autostart(previous.autostart)
+                    .map_err(|rollback| format!("{error}. Autostart rollback: {rollback}"))?;
+            }
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+}

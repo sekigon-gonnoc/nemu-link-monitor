@@ -1,0 +1,21 @@
+{
+  "identifier": "monitor",
+  "description": "Local monitor window snapshot and update events",
+  "windows": [
+    "monitor"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "notification:allow-is-permission-granted",
+    "allow-snapshot",
+    "allow-battery-history",
+    "allow-clear-battery-history",
+    "allow-preferences",
+    "allow-app-version",
+    "allow-save-preferences",
+    "allow-check-update",
+    "allow-install-update",
+    "allow-open-studio"
+  ]
+}
