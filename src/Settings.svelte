@@ -5,8 +5,10 @@
   import type { Preferences, UpdateCheck } from './types';
   import licenseText from '../LICENSE?raw';
 
-  let { settings, onSave, onClearHistory }: {
+  let { settings, startupUpdate, startupUpdateError, onSave, onClearHistory }: {
     settings: Preferences;
+    startupUpdate?: UpdateCheck;
+    startupUpdateError?: string;
     onSave: (settings: Preferences) => void;
     onClearHistory: () => void;
   } = $props();
@@ -21,10 +23,18 @@
   let appVersion = $state('');
   let appVersionError = $state('');
   let clearingHistory = $state(false);
+  let savingUpdatePreference = $state(false);
+  let updatePreferenceError = $state('');
   let clearHistoryError = $state('');
   let clearDialog: HTMLDialogElement;
   let licenseDialog: HTMLDialogElement;
   let t = $derived(translate(settings.language));
+
+  $effect(() => {
+    if (checking || updateResult !== undefined || updateError) return;
+    if (startupUpdate !== undefined) updateResult = startupUpdate;
+    else if (startupUpdateError) updateError = t('更新を確認できませんでした。', 'Could not check for updates.') + ' ' + startupUpdateError;
+  });
 
   onMount(() => {
     void invoke<string>('app_version')
@@ -80,6 +90,24 @@
       updateError = t('更新を確認できませんでした。', 'Could not check for updates.') + ' ' + String(error);
     } finally {
       checking = false;
+    }
+  }
+
+  async function saveStartupUpdatePreference(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const checkUpdatesOnStartup = input.checked;
+    const next = { ...settings, checkUpdatesOnStartup };
+    savingUpdatePreference = true;
+    updatePreferenceError = '';
+    try {
+      const saved = await invoke<Preferences>('save_preferences', { settings: next });
+      draft = { ...draft, checkUpdatesOnStartup: saved.checkUpdatesOnStartup };
+      onSave(saved);
+    } catch (error) {
+      input.checked = settings.checkUpdatesOnStartup;
+      updatePreferenceError = String(error);
+    } finally {
+      savingUpdatePreference = false;
     }
   }
 
@@ -204,6 +232,18 @@
       {/if}
     </div>
   </div>
+  <label class="setting">
+    <span>{t('起動時に更新を確認', 'Check for updates on startup')}</span>
+    <input
+      type="checkbox"
+      checked={settings.checkUpdatesOnStartup}
+      onchange={saveStartupUpdatePreference}
+      disabled={savingUpdatePreference || installing}
+    />
+  </label>
+  {#if updatePreferenceError}
+    <p class="muted" role="alert">{t('設定を保存できませんでした。', 'Could not save the setting.')} {updatePreferenceError}</p>
+  {/if}
   <div role="status">
     {#if updateError}
       <p class="muted">{updateError}</p>

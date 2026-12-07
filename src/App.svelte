@@ -5,7 +5,9 @@
   import Settings from './Settings.svelte';
   import BatteryChart from './BatteryChart.svelte';
   import { translate, usbLabels } from './strings';
-  import type { BatteryPoint, Page, Preferences, Snapshot, Status, Update } from './types';
+  import type {
+    BatteryPoint, Page, Preferences, Snapshot, Status, Update, UpdateCheck,
+  } from './types';
 
   let page = $state<Page>(location.hash === '#settings' ? 'settings' : 'details');
   let settings = $state<Preferences>();
@@ -15,6 +17,8 @@
   let batteryRange = $state(24 * 60 * 60 * 1000);
   let systemDark = $state(false);
   let error = $state('');
+  let startupUpdate = $state<UpdateCheck>();
+  let startupUpdateError = $state('');
   let revision = -1;
   let historyRequest = 0;
   const batteryRanges = [
@@ -110,6 +114,11 @@
         ]);
         if (disposed) return;
         settings = saved;
+        if (saved.checkUpdatesOnStartup) {
+          void invoke<UpdateCheck>('check_update')
+            .then((result) => { startupUpdate = result; })
+            .catch((failure) => { startupUpdateError = String(failure); });
+        }
         apply(initial);
         pending.sort((a, b) => a.revision - b.revision).forEach(apply);
         ready = true;
@@ -186,7 +195,13 @@
   {#if error}
     <p class="panel" role="alert">{t('モニターを開けませんでした。', 'Could not open the monitor.')} {error}</p>
   {:else if page === 'settings' && settings}
-    <Settings {settings} onSave={(saved) => settings = saved} onClearHistory={() => batteryHistory = []} />
+    <Settings
+      {settings}
+      {startupUpdate}
+      {startupUpdateError}
+      onSave={(saved) => settings = saved}
+      onClearHistory={() => batteryHistory = []}
+    />
   {:else if status}
     {#if status.usb === 'connected' && !status.batterySupported}
       <p class="muted">{t('このファームウェアでは残量と接続状態を取得できません。', 'Battery and keyboard connection status are unavailable on this firmware.')}</p>

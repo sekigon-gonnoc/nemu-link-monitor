@@ -13,6 +13,7 @@ export interface Preferences {
   language: Language;
   studioRssi: boolean;
   studioPort: string;
+  checkUpdatesOnStartup: boolean;
 }
 
 export interface Side {

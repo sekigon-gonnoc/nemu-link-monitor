@@ -53,6 +53,7 @@ pub struct Preferences {
     pub language: Language,
     pub studio_rssi: bool,
     pub studio_port: String,
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for Preferences {
@@ -66,6 +67,7 @@ impl Default for Preferences {
             language: Language::Ja,
             studio_rssi: true,
             studio_port: String::new(),
+            check_updates_on_startup: true,
         }
     }
 }

@@ -61,7 +61,7 @@ sudo udevadm control --reload-rules
 
 ## 更新
 
-設定画面の「更新を確認」で新しいバージョンを確認できます。更新が見つかった場合は「ダウンロードして再起動」を選ぶと、署名を検証してインストールします。更新は公開済みの[GitHub Releases](https://github.com/sekigon-gonnoc/nemu-link-monitor/releases)から配信します。
+アプリの起動時に更新を確認します。この動作は設定画面の「アプリの更新」で切り替えられます。設定画面の「更新を確認」からも手動で確認できます。更新が見つかった場合は「ダウンロードして再起動」を選ぶと、署名を検証してインストールします。更新は公開済みの[GitHub Releases](https://github.com/sekigon-gonnoc/nemu-link-monitor/releases)から配信します。
 
 ## ライセンス
 
