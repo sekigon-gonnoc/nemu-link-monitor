@@ -38,6 +38,7 @@ struct Connection {
     battery_samples: [u8; 2],
     last_history: Option<[Battery; 2]>,
     last_history_at: Instant,
+    last_persist_at: Option<Instant>,
 }
 
 impl Connection {
@@ -53,6 +54,7 @@ impl Connection {
             battery_samples: [0; 2],
             last_history: None,
             last_history_at: Instant::now(),
+            last_persist_at: None,
         }
     }
 
@@ -81,7 +83,7 @@ impl Connection {
                         left: None,
                         right: None,
                     };
-                    if shared.battery_history.record(point) {
+                    if shared.battery_history.record(point, false) {
                         let _ = app.emit_to(WINDOW, "battery-history-update", vec![point]);
                         self.last_history = Some([Battery::default(); 2]);
                         self.last_history_at = Instant::now();
@@ -171,7 +173,7 @@ impl Connection {
             .iter()
             .any(|side| side.connected == Some(true) && side.percent.is_some());
         let periodic_history = instant.duration_since(self.last_history_at)
-            >= Duration::from_secs(10 * 60)
+            >= Duration::from_secs(60)
             && has_fresh_value;
         let first_history = self.last_history.is_none() && has_fresh_value;
         if history_changed || periodic_history || first_history {
@@ -180,10 +182,16 @@ impl Connection {
                 left: current_history[0].percent.map(f64::from),
                 right: current_history[1].percent.map(f64::from),
             };
-            if shared.battery_history.record(point) {
+            let persist = self
+                .last_persist_at
+                .is_none_or(|last| instant.duration_since(last) >= Duration::from_secs(5 * 60));
+            if shared.battery_history.record(point, persist) {
                 let _ = app.emit_to(WINDOW, "battery-history-update", vec![point]);
                 self.last_history = Some(current_history);
                 self.last_history_at = instant;
+                if persist {
+                    self.last_persist_at = Some(instant);
+                }
             }
         }
 
@@ -267,6 +275,7 @@ impl Connection {
         self.battery_samples = [0; 2];
         self.last_history = None;
         self.last_history_at = Instant::now();
+        self.last_persist_at = None;
         self.active = Some(dongle);
         Ok(report)
     }

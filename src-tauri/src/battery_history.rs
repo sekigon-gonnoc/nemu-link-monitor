@@ -14,7 +14,9 @@ use std::{
 };
 
 const YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
-const FLUSH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const RAM_HISTORY_MS: u64 = 60 * 60 * 1000;
+const RAM_HISTORY_CAPACITY: usize = 60;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_BUFFERED: usize = 8192;
@@ -28,7 +30,10 @@ pub struct BatteryPoint {
 }
 
 enum Command {
-    Record(BatteryPoint),
+    Record {
+        point: BatteryPoint,
+        persist: bool,
+    },
     Load {
         from: u64,
         to: u64,
@@ -60,30 +65,35 @@ impl BatteryHistory {
         })
     }
 
-    pub fn record(&self, point: BatteryPoint) -> bool {
+    pub fn record(&self, point: BatteryPoint, persist: bool) -> bool {
         let accepting = self.accepting.lock().unwrap();
         if !*accepting {
             return false;
         }
-        if self
-            .buffered
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_BUFFERED).then_some(count + 1)
-            })
-            .is_err()
+        if persist
+            && self
+                .buffered
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count < MAX_BUFFERED).then_some(count + 1)
+                })
+                .is_err()
         {
             eprintln!("battery history buffer is full; sample will be retried");
             return false;
         }
-        match self.tx.try_send(Command::Record(point)) {
+        match self.tx.try_send(Command::Record { point, persist }) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                self.buffered.fetch_sub(1, Ordering::AcqRel);
+                if persist {
+                    self.buffered.fetch_sub(1, Ordering::AcqRel);
+                }
                 eprintln!("battery history queue is full; sample will be retried");
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
-                self.buffered.fetch_sub(1, Ordering::AcqRel);
+                if persist {
+                    self.buffered.fetch_sub(1, Ordering::AcqRel);
+                }
                 false
             }
         }
@@ -127,6 +137,7 @@ fn receive_error(_: mpsc::RecvError) -> io::Error {
 
 fn storage_loop(directory: PathBuf, rx: Receiver<Command>, buffered: Arc<AtomicUsize>) {
     let mut pending = VecDeque::<BatteryPoint>::new();
+    let mut recent = VecDeque::<BatteryPoint>::with_capacity(RAM_HISTORY_CAPACITY);
     let mut retry_due = Instant::now() + FLUSH_INTERVAL;
     let mut prune_due = Instant::now() + RETENTION_CHECK_INTERVAL;
     let mut last_at: u64 = 0;
@@ -144,16 +155,32 @@ fn storage_loop(directory: PathBuf, rx: Receiver<Command>, buffered: Arc<AtomicU
         };
         let timeout = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(timeout) {
-            Ok(Command::Record(mut point)) => {
-                if pending.is_empty() {
+            Ok(Command::Record { mut point, persist }) => {
+                if persist && pending.is_empty() {
                     retry_due = Instant::now() + FLUSH_INTERVAL;
                 }
                 point.at = point.at.max(last_at.saturating_add(1));
                 last_at = point.at;
-                pending.push_back(point);
+                recent.push_back(point);
+                while recent.len() > RAM_HISTORY_CAPACITY
+                    || recent
+                        .front()
+                        .is_some_and(|old| point.at.saturating_sub(old.at) > RAM_HISTORY_MS)
+                {
+                    recent.pop_front();
+                }
+                if persist {
+                    pending.push_back(point);
+                }
             }
             Ok(Command::Load { from, to, reply }) => {
                 let result = load_range(&directory, from, to, now_ms()).map(|mut points| {
+                    points.extend(
+                        recent
+                            .iter()
+                            .copied()
+                            .filter(|point| (from..=to).contains(&point.at)),
+                    );
                     points.extend(
                         pending
                             .iter()
@@ -170,6 +197,7 @@ fn storage_loop(directory: PathBuf, rx: Receiver<Command>, buffered: Arc<AtomicU
                 if result.is_ok() {
                     buffered.fetch_sub(pending.len(), Ordering::AcqRel);
                     pending.clear();
+                    recent.clear();
                     last_at = 0;
                 }
                 let _ = reply.send(result);
