@@ -149,9 +149,17 @@ impl Monitor {
         Some(sample)
     }
 
-    pub fn low_battery(&mut self, enabled: bool, threshold: u8) -> [Option<u8>; 2] {
+    pub fn low_battery(
+        &mut self,
+        enabled: bool,
+        threshold: u8,
+        ready: [bool; 2],
+    ) -> [Option<u8>; 2] {
         let mut alerts = [None; 2];
         for (index, side) in self.status.sides.iter().enumerate() {
+            if !ready[index] {
+                continue;
+            }
             if let Some(level) = side.battery.filter(|_| side.connected == Some(true)) {
                 if level > threshold {
                     self.low_notified[index] = false;
@@ -219,14 +227,14 @@ mod tests {
     fn low_battery_rearms_only_after_recovery() {
         let mut monitor = Monitor::new(false);
         monitor.report(report(15, true));
-        assert_eq!(monitor.low_battery(true, 20), [Some(15), None]);
+        assert_eq!(monitor.low_battery(true, 20, [true; 2]), [Some(15), None]);
         monitor.disconnected(UsbStatus::Disconnected);
         monitor.report(report(14, true));
-        assert_eq!(monitor.low_battery(true, 20), [None, None]);
+        assert_eq!(monitor.low_battery(true, 20, [true; 2]), [None, None]);
         monitor.report(report(21, true));
-        assert_eq!(monitor.low_battery(true, 20), [None, None]);
+        assert_eq!(monitor.low_battery(true, 20, [true; 2]), [None, None]);
         monitor.report(report(20, true));
-        assert_eq!(monitor.low_battery(true, 20), [Some(20), None]);
+        assert_eq!(monitor.low_battery(true, 20, [true; 2]), [Some(20), None]);
     }
 
     #[test]

@@ -33,6 +33,7 @@ struct Connection {
     identity: Option<Identity>,
     next_rssi: Instant,
     battery: [Battery; 2],
+    battery_ready: [bool; 2],
     next_battery: Instant,
     battery_sum: [u32; 2],
     battery_samples: [u8; 2],
@@ -49,6 +50,7 @@ impl Connection {
             identity: None,
             next_rssi: Instant::now(),
             battery: [Battery::default(); 2],
+            battery_ready: [false; 2],
             next_battery: Instant::now() + Duration::from_secs(60),
             battery_sum: [0; 2],
             battery_samples: [0; 2],
@@ -114,15 +116,22 @@ impl Connection {
             if link_changed && self.battery[index].connected != side.connected {
                 self.battery_sum[index] = 0;
                 self.battery_samples[index] = 0;
+                self.battery_ready[index] = false;
             }
             if side.connected == Some(true) {
                 if let Some(percent) = side.percent {
                     self.battery_sum[index] += u32::from(percent);
                     self.battery_samples[index] = self.battery_samples[index].saturating_add(1);
+                    if !self.battery_ready[index] {
+                        // Show the live value while the first minute average is being collected.
+                        // It is excluded from history until a complete average is available.
+                        self.battery[index].percent = Some(percent);
+                    }
                 }
             } else {
                 self.battery_sum[index] = 0;
                 self.battery_samples[index] = 0;
+                self.battery_ready[index] = false;
             }
         }
         if instant >= self.next_battery {
@@ -131,6 +140,7 @@ impl Connection {
                     configured: side.configured,
                     connected: side.connected,
                     percent: if self.battery_samples[index] > 0 {
+                        self.battery_ready[index] = true;
                         Some(
                             ((self.battery_sum[index] + u32::from(self.battery_samples[index]) / 2)
                                 / u32::from(self.battery_samples[index]))
@@ -157,11 +167,11 @@ impl Connection {
             sides: self.battery,
             ..report
         });
-        let current_history = self.battery.map(|side| Battery {
-            percent: (side.connected == Some(true))
-                .then_some(side.percent)
+        let current_history = std::array::from_fn(|index| Battery {
+            percent: (self.battery[index].connected == Some(true) && self.battery_ready[index])
+                .then_some(self.battery[index].percent)
                 .flatten(),
-            ..side
+            ..self.battery[index]
         });
         let history_changed = self.last_history.is_some_and(|previous| {
             previous
@@ -270,6 +280,7 @@ impl Connection {
             self.identity = Some(identity);
         }
         self.battery = [Battery::default(); 2];
+        self.battery_ready = [false; 2];
         self.next_battery = Instant::now() + Duration::from_secs(60);
         self.battery_sum = [0; 2];
         self.battery_samples = [0; 2];
@@ -301,7 +312,15 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool) {
         };
         let (update, status, alerts) = {
             let mut monitor = shared.monitor.lock().unwrap();
-            let alerts = monitor.low_battery(preferences.notifications, preferences.low_threshold);
+            let alerts = monitor.low_battery(
+                preferences.notifications,
+                preferences.low_threshold,
+                if mock {
+                    [true; 2]
+                } else {
+                    connection.battery_ready
+                },
+            );
             let update =
                 (previous != monitor.status || point.is_some()).then(|| monitor.advance(point));
             (update, monitor.status, alerts)
