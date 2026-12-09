@@ -80,6 +80,12 @@ dd { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
 .legend { display: flex; align-items: center; gap: 13px; color: var(--muted); font-size: 12px; }
 .empty { min-height: 160px; display: grid; place-items: center; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 7px; }
 p.muted { margin-bottom: 8px; }
+.startup-update-dialog { width: min(440px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 12px; padding: 22px; background: var(--surface); color: var(--ink); }
+.startup-update-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.startup-update-dialog h2 { margin-bottom: 12px; }
+.startup-update-dialog p { color: var(--muted); line-height: 1.5; margin-bottom: 10px; }
+.startup-update-dialog .startup-update-error { color: var(--low); }
+.startup-update-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 @media (max-width: 620px) {
   main { padding: 18px 16px 24px; }
   .keyboards { grid-template-columns: 1fr; }

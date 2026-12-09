@@ -19,6 +19,9 @@
   let error = $state('');
   let startupUpdate = $state<UpdateCheck>();
   let startupUpdateError = $state('');
+  let installingStartupUpdate = $state(false);
+  let startupUpdateInstallError = $state('');
+  let startupUpdateDialog: HTMLDialogElement;
   let revision = -1;
   let historyRequest = 0;
   const batteryRanges = [
@@ -65,6 +68,12 @@
   $effect(() => {
     document.documentElement.lang = language;
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  });
+
+  $effect(() => {
+    if (startupUpdate?.status === 'available' && startupUpdateDialog && !startupUpdateDialog.open) {
+      startupUpdateDialog.showModal();
+    }
   });
 
   function apply(update: Update) {
@@ -171,6 +180,18 @@
   function openStudio() {
     void invoke('open_studio');
   }
+
+  async function installStartupUpdate() {
+    installingStartupUpdate = true;
+    startupUpdateInstallError = '';
+    try {
+      await invoke('install_update');
+    } catch (failure) {
+      startupUpdateInstallError = String(failure);
+    } finally {
+      installingStartupUpdate = false;
+    }
+  }
 </script>
 
 <main>
@@ -269,4 +290,27 @@
   {:else}
     <p role="status" class="muted">{t('状態を取得中…', 'Loading monitor status…')}</p>
   {/if}
+
+  <dialog bind:this={startupUpdateDialog} class="startup-update-dialog">
+    <h2>{t('アプリの更新があります', 'App update available')}</h2>
+    {#if startupUpdate?.status === 'available'}
+      <p>{t('新しいバージョン', 'New version')}: {startupUpdate.version}</p>
+    {/if}
+    <p>{t('更新をダウンロードしてアプリを再起動できます。', 'Download the update and restart the app now?')}</p>
+    {#if startupUpdateInstallError}
+      <p class="startup-update-error" role="alert">
+        {t('更新をインストールできませんでした。', 'Could not install the update.')} {startupUpdateInstallError}
+      </p>
+    {/if}
+    <div class="startup-update-actions">
+      <button type="button" onclick={() => startupUpdateDialog.close()} disabled={installingStartupUpdate}>
+        {t('後で', 'Later')}
+      </button>
+      <button class="primary" type="button" onclick={installStartupUpdate} disabled={installingStartupUpdate}>
+        {installingStartupUpdate
+          ? t('更新中…', 'Installing…')
+          : t('ダウンロードして再起動', 'Download and restart')}
+      </button>
+    </div>
+  </dialog>
 </main>
