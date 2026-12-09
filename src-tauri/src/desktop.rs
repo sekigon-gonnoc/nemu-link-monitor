@@ -391,6 +391,7 @@ pub fn open(app: &AppHandle, page: &'static str) {
         if let Some(window) = handle.get_webview_window(WINDOW) {
             let _ = handle.emit_to(WINDOW, "monitor-page", page);
             let _ = window.unminimize();
+            let _ = window.set_always_on_top(false);
             let _ = window.set_focus();
             return;
         }
@@ -402,14 +403,17 @@ pub fn open(app: &AppHandle, page: &'static str) {
             .theme
             .native();
         let url = WebviewUrl::App(format!("index.html#{page}").into());
-        if let Err(error) = WebviewWindowBuilder::new(&handle, WINDOW, url)
+        match WebviewWindowBuilder::new(&handle, WINDOW, url)
             .title(APP_NAME)
             .inner_size(940.0, 780.0)
             .min_inner_size(440.0, 580.0)
             .theme(theme)
             .build()
         {
-            eprintln!("webview: {error}");
+            Ok(window) => {
+                let _ = window.set_focus();
+            }
+            Err(error) => eprintln!("webview: {error}"),
         }
     });
 }
