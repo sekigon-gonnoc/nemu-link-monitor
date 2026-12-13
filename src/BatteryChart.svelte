@@ -3,10 +3,11 @@
   import 'uplot/dist/uPlot.min.css';
   import type { BatteryPoint, Language } from './types';
 
-  let { history, language, dark, swapSides, rangeMs, minMv, maxMv }: {
+  let { history, language, dark, singleKeyboard, swapSides, rangeMs, minMv, maxMv }: {
     history: BatteryPoint[];
     language: Language;
     dark: boolean;
+    singleKeyboard: boolean;
     swapSides: boolean;
     rangeMs: number;
     minMv: number;
@@ -118,9 +119,11 @@
               year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
             })
             : '';
-          const leftLabel = language === 'ja' ? '左' : 'Left';
+          const leftLabel = singleKeyboard ? (language === 'ja' ? 'キーボード' : 'Keyboard') : (language === 'ja' ? '左' : 'Left');
           const rightLabel = language === 'ja' ? '右' : 'Right';
-          tooltip.textContent = `${timestamp}\n${leftLabel}: ${format(left)}\n${rightLabel}: ${format(right)}`;
+          tooltip.textContent = singleKeyboard
+            ? `${timestamp}\n${leftLabel}: ${format(left)}`
+            : `${timestamp}\n${leftLabel}: ${format(left)}\n${rightLabel}: ${format(right)}`;
           tooltip.style.display = 'block';
           const leftPx = (chart.cursor.left ?? 0) + 12;
           const topPx = (chart.cursor.top ?? 0) + 12;

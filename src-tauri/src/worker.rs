@@ -292,7 +292,7 @@ impl Connection {
     }
 }
 
-pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool) {
+pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool) {
     if !mock {
         HidApi::disable_device_discovery();
     }
@@ -304,7 +304,7 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool) {
         let previous = shared.monitor.lock().unwrap().status;
         let (point, delay) = if mock {
             let mut monitor = shared.monitor.lock().unwrap();
-            let point = mock_tick(&mut monitor, step, preferences.studio_rssi);
+            let point = mock_tick(&mut monitor, step, preferences.studio_rssi, mock_single);
             step = (step + 1) % 40;
             (point, Duration::from_secs(2))
         } else {
@@ -365,9 +365,30 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool) {
     }
 }
 
-fn mock_tick(monitor: &mut Monitor, step: i16, rssi_enabled: bool) -> Option<Sample> {
-    if (30..34).contains(&step) {
+fn mock_tick(monitor: &mut Monitor, step: i16, rssi_enabled: bool, single: bool) -> Option<Sample> {
+    if !single && (30..34).contains(&step) {
         return monitor.disconnected(UsbStatus::Disconnected);
+    }
+    if single {
+        monitor.report(Report {
+            sides: [
+                Battery {
+                    configured: Some(true),
+                    connected: Some(true),
+                    percent: Some(74 + (step.rem_euclid(7) as u8)),
+                },
+                Battery {
+                    configured: Some(false),
+                    ..Battery::default()
+                },
+            ],
+            battery_supported: true,
+        });
+        return if rssi_enabled {
+            monitor.rssi(DiagnosticStatus::Available, [Some(-52), None], now_ms())
+        } else {
+            monitor.rssi(DiagnosticStatus::Disabled, [None; 2], now_ms())
+        };
     }
     let left_connected = !(9..14).contains(&step);
     let right_connected = !(3..8).contains(&step);

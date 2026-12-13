@@ -44,6 +44,7 @@
         const current = sides[side].battery ?? (side === 0 ? 76 : 61);
         const start = Math.min(100, current + (side === 0 ? 16 : 28));
         const variation = Math.sin(progress * Math.PI * 4 + side) * 2 * Math.sin(progress * Math.PI);
+        if (sides[side].configured === false) return null;
         return Math.max(0, Math.min(100, Math.round(start + (current - start) * progress + variation)));
       };
       return {
@@ -68,6 +69,11 @@
   let displaySides = $derived(
     settings?.swapSides ? [...(status?.sides ?? [])].reverse() : status?.sides ?? [],
   );
+  let configuredSideCount = $derived(status?.sides.filter((side) => side.configured === true).length ?? 0);
+  let visibleSides = $derived(
+    configuredSideCount > 0 ? displaySides.filter((side) => side.configured !== false) : displaySides,
+  );
+  let singleKeyboard = $derived(configuredSideCount === 1);
 
   $effect(() => {
     document.documentElement.lang = language;
@@ -232,11 +238,11 @@
       <p class="muted">{t('このファームウェアでは残量と接続状態を取得できません。', 'Battery and keyboard connection status are unavailable on this firmware.')}</p>
     {/if}
     <div class="keyboards">
-      {#each displaySides as side, index (index)}
+      {#each visibleSides as side, index (index)}
         {@const low = side.battery !== null && side.battery <= (settings?.lowThreshold ?? 20)}
         {@const signalStrength = rssiLevel(side.rssi)}
-        {@const sideName = index === 0 ? t('左キーボード', 'Left keyboard') : t('右キーボード', 'Right keyboard')}
-        <section class="panel keyboard" class:right={index === 1}>
+        {@const sideName = singleKeyboard ? t('キーボード', 'Keyboard') : index === 0 ? t('左キーボード', 'Left keyboard') : t('右キーボード', 'Right keyboard')}
+        <section class="panel keyboard" class:right={!singleKeyboard && index === 1}>
           <div class="section-heading">
             <h2><span class="side-marker"></span>{sideName}</h2>
             <span class="side-state">
@@ -286,13 +292,17 @@
         </div>
       </div>
       {#if hasBatteryHistory}
-        <BatteryChart history={chartHistory} {language} {dark} swapSides={settings?.swapSides ?? false} rangeMs={batteryRange} minMv={settings?.batteryMinMv ?? 3300} maxMv={settings?.batteryMaxMv ?? 4200} />
+        <BatteryChart history={chartHistory} {language} {dark} {singleKeyboard} swapSides={!singleKeyboard && (settings?.swapSides ?? false)} rangeMs={batteryRange} minMv={settings?.batteryMinMv ?? 3300} maxMv={settings?.batteryMaxMv ?? 4200} />
       {:else}
         <div class="empty">{t('バッテリーデータがありません', 'No battery history yet')}</div>
       {/if}
       <div class="legend">
-        <span><i></i>{t('左', 'Left')}</span>
-        <span class="right"><i></i>{t('右', 'Right')}</span>
+        {#if singleKeyboard}
+          <span><i></i>{t('キーボード', 'Keyboard')}</span>
+        {:else}
+          <span><i></i>{t('左', 'Left')}</span>
+          <span class="right"><i></i>{t('右', 'Right')}</span>
+        {/if}
       </div>
     </section>
   {:else}

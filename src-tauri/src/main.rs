@@ -151,8 +151,10 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    let mock =
-        args.iter().any(|arg| arg == "--mock") || std::env::var_os("NEMU_LINK_MOCK").is_some();
+    let mock_single = args.iter().any(|arg| arg == "--mock-single");
+    let mock = mock_single
+        || args.iter().any(|arg| arg == "--mock")
+        || std::env::var_os("NEMU_LINK_MOCK").is_some();
     let show = args.iter().any(|arg| arg == "--show");
     let show_studio = args
         .iter()
@@ -204,7 +206,7 @@ fn main() {
             });
             std::thread::Builder::new()
                 .name("nemu-monitor".into())
-                .spawn(move || worker::run(handle, receiver, mock))?;
+                .spawn(move || worker::run(handle, receiver, mock, mock_single))?;
             if show {
                 desktop::open(app.handle(), "details");
             }
