@@ -15,7 +15,9 @@
 
   let draft = $state<Preferences>(untrack(() => ({ ...settings })));
   let saving = $state(false);
-  let saveResult = $state('');
+  let saveError = $state('');
+  let saveRevision = 0;
+  let saveQueue: Promise<void> = Promise.resolve();
   let updateResult = $state<UpdateCheck>();
   let updateError = $state('');
   let checking = $state(false);
@@ -23,8 +25,6 @@
   let appVersion = $state('');
   let appVersionError = $state('');
   let clearingHistory = $state(false);
-  let savingUpdatePreference = $state(false);
-  let updatePreferenceError = $state('');
   let clearHistoryError = $state('');
   let thirdPartyLicenses = $state('');
   let loadingLicenses = $state(false);
@@ -45,42 +45,40 @@
       .catch((error) => { appVersionError = String(error); });
   });
 
-  async function save(event: SubmitEvent) {
-    event.preventDefault();
-    saving = true;
-    saveResult = '';
-    try {
-      const saved = await invoke<Preferences>('save_preferences', { settings: { ...draft } });
-      draft = { ...saved };
-      onSave(saved);
-      saveResult = translate(saved.language)('保存しました。', 'Settings saved.');
-    } catch (error) {
-      saveResult = t('保存できませんでした。', 'Could not save the settings.') + ' ' + String(error);
-    } finally {
+  function saveDraft() {
+    const revision = ++saveRevision;
+    const next = { ...draft };
+    if (!Number.isInteger(next.lowThreshold) || next.lowThreshold < 1 || next.lowThreshold > 100) {
+      saveError = t('低残量の閾値は1〜100%で指定してください。', 'Set the low battery threshold between 1 and 100%.');
       saving = false;
+      return;
     }
-  }
-
-  async function saveSwapSides(event: Event) {
-    const swapSides = (event.currentTarget as HTMLInputElement).checked;
-    const previous = { ...settings };
-    const next = { ...draft, swapSides };
-    draft = next;
-    onSave(next);
-    saving = true;
-    saveResult = '';
-    try {
-      const saved = await invoke<Preferences>('save_preferences', { settings: next });
-      draft = { ...saved };
-      onSave(saved);
-      saveResult = translate(saved.language)('保存しました。', 'Settings saved.');
-    } catch (error) {
-      draft = previous;
-      onSave(previous);
-      saveResult = t('保存できませんでした。', 'Could not save the settings.') + ' ' + String(error);
-    } finally {
+    if (!Number.isInteger(next.batteryMinMv) || !Number.isInteger(next.batteryMaxMv)
+      || next.batteryMinMv < 1 || next.batteryMinMv > 10000
+      || next.batteryMaxMv < 1 || next.batteryMaxMv > 10000
+      || next.batteryMinMv >= next.batteryMaxMv) {
+      saveError = t('最小電圧と最大電圧は、1〜10000 mVの範囲で最小値を小さくしてください。', 'Set minimum and maximum voltages from 1 to 10000 mV, with minimum below maximum.');
       saving = false;
+      return;
     }
+    saveError = '';
+    saving = true;
+    saveQueue = saveQueue.then(async () => {
+      try {
+        const saved = await invoke<Preferences>('save_preferences', { settings: next });
+        if (revision === saveRevision) {
+          draft = { ...saved };
+          onSave(saved);
+        }
+      } catch (error) {
+        if (revision === saveRevision) {
+          saveError = t('設定を保存できませんでした。', 'Could not save the settings.') + ' ' + String(error);
+          draft = { ...settings };
+        }
+      } finally {
+        if (revision === saveRevision) saving = false;
+      }
+    });
   }
 
   async function check() {
@@ -96,22 +94,10 @@
     }
   }
 
-  async function saveStartupUpdatePreference(event: Event) {
+  function saveStartupUpdatePreference(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
-    const checkUpdatesOnStartup = input.checked;
-    const next = { ...settings, checkUpdatesOnStartup };
-    savingUpdatePreference = true;
-    updatePreferenceError = '';
-    try {
-      const saved = await invoke<Preferences>('save_preferences', { settings: next });
-      draft = { ...draft, checkUpdatesOnStartup: saved.checkUpdatesOnStartup };
-      onSave(saved);
-    } catch (error) {
-      input.checked = settings.checkUpdatesOnStartup;
-      updatePreferenceError = String(error);
-    } finally {
-      savingUpdatePreference = false;
-    }
+    draft = { ...draft, checkUpdatesOnStartup: input.checked };
+    saveDraft();
   }
 
   async function installUpdate() {
@@ -156,21 +142,22 @@
   }
 </script>
 
-<form class="panel settings" onsubmit={save}>
+<section class="panel settings">
   <div class="section-heading">
     <h2>{t('設定', 'Settings')}</h2>
+    {#if saveError}<span role="alert" class="save-error">{saveError}</span>{/if}
   </div>
-  <fieldset disabled={saving}>
+  <fieldset>
     <div class="setting">
       <label for="language">{t('言語', 'Language')}</label>
-      <select id="language" bind:value={draft.language}>
+      <select id="language" bind:value={draft.language} onchange={saveDraft} disabled={saving}>
         <option value="ja">日本語</option>
         <option value="en">English</option>
       </select>
     </div>
     <div class="setting">
       <label for="theme">{t('テーマ', 'Theme')}</label>
-      <select id="theme" bind:value={draft.theme}>
+      <select id="theme" bind:value={draft.theme} onchange={saveDraft} disabled={saving}>
         <option value="system">{t('システム', 'System')}</option>
         <option value="light">{t('ライト', 'Light')}</option>
         <option value="dark">{t('ダーク', 'Dark')}</option>
@@ -178,44 +165,38 @@
     </div>
     <label class="setting">
       <span>{t('ログイン時に起動', 'Launch at login')}</span>
-      <input type="checkbox" bind:checked={draft.autostart} />
+      <input type="checkbox" bind:checked={draft.autostart} onchange={saveDraft} disabled={saving} />
     </label>
     <label class="setting">
       <span>{t('バッテリー低下通知', 'Low battery notifications')}</span>
-      <input type="checkbox" bind:checked={draft.notifications} />
+      <input type="checkbox" bind:checked={draft.notifications} onchange={saveDraft} disabled={saving} />
     </label>
     <div class="setting">
       <label for="threshold">{t('低残量の閾値', 'Low battery threshold')}</label>
-      <span class="threshold"><input id="threshold" type="number" min="1" max="100" required bind:value={draft.lowThreshold} /> %</span>
+      <span class="threshold"><input id="threshold" type="number" min="1" max="100" required bind:value={draft.lowThreshold} onchange={saveDraft} disabled={saving} /> %</span>
     </div>
     <div class="setting">
-      <label for="battery-max">{t('バッテリー最大電圧', 'Battery maximum voltage')}</label>
-      <span class="threshold"><input id="battery-max" type="number" min="1" max="10000" required bind:value={draft.batteryMaxMv} /> mV</span>
+      <span class="setting-label"><label for="battery-max">{t('バッテリー最大電圧', 'Battery maximum voltage')}</label><span class="setting-description">{t('残量100%に対応する電圧', 'Voltage for 100% charge')}</span></span>
+      <span class="threshold"><input id="battery-max" type="number" min="1" max="10000" required bind:value={draft.batteryMaxMv} onchange={saveDraft} disabled={saving} /> mV</span>
     </div>
     <div class="setting">
-      <label for="battery-min">{t('バッテリー最小電圧', 'Battery minimum voltage')}</label>
-      <span class="threshold"><input id="battery-min" type="number" min="1" max="10000" required bind:value={draft.batteryMinMv} /> mV</span>
+      <span class="setting-label"><label for="battery-min">{t('バッテリー最小電圧', 'Battery minimum voltage')}</label><span class="setting-description">{t('残量0%に対応する電圧', 'Voltage for 0% charge')}</span></span>
+      <span class="threshold"><input id="battery-min" type="number" min="1" max="10000" required bind:value={draft.batteryMinMv} onchange={saveDraft} disabled={saving} /> mV</span>
     </div>
-    <p class="muted tip">{t('残量0%と100%に対応する電圧を設定します。', 'Set the voltages that correspond to 0% and 100%.')}</p>
     <label class="setting">
       <span>{t('左右を入れ替える', 'Swap left and right')}</span>
-      <input type="checkbox" bind:checked={draft.swapSides} onchange={saveSwapSides} />
+      <input type="checkbox" bind:checked={draft.swapSides} onchange={saveDraft} disabled={saving} />
     </label>
     <label class="setting">
       <span>{t('Studio診断からRSSIを取得', 'Read RSSI from Studio diagnostics')}</span>
-      <input type="checkbox" bind:checked={draft.studioRssi} />
+      <input type="checkbox" bind:checked={draft.studioRssi} onchange={saveDraft} disabled={saving} />
     </label>
     <div class="setting">
-      <label for="port">{t('Studioポート', 'Studio port')}</label>
-      <input id="port" type="text" bind:value={draft.studioPort} placeholder={t('自動検出', 'Auto-detect')} disabled={!draft.studioRssi} />
+      <span class="setting-label"><label for="port">{t('Studioポート', 'Studio port')}</label><span class="setting-description">{t('通常は自動検出。同じドングルのStudioポートを指定できます', 'Auto-detected by default; specify this dongle’s Studio port if needed')}</span></span>
+      <input id="port" type="text" bind:value={draft.studioPort} placeholder={t('自動検出', 'Auto-detect')} onchange={saveDraft} disabled={!draft.studioRssi || saving} />
     </div>
-    <p class="muted tip">{t('通常は自動検出を使用します。指定する場合は同じドングルのStudioポートを入力してください。', 'Use auto-detect by default. If you specify a port, enter the Studio port for this dongle.')}</p>
   </fieldset>
-  <div class="actions">
-    <button class="primary" type="submit" disabled={saving}>{t('保存', 'Save')}</button>
-    <span role="status">{saveResult}</span>
-  </div>
-</form>
+</section>
 
 <section class="panel settings">
   <div class="section-heading">
@@ -263,14 +244,11 @@
     <span>{t('起動時に更新を確認', 'Check for updates on startup')}</span>
     <input
       type="checkbox"
-      checked={settings.checkUpdatesOnStartup}
+      checked={draft.checkUpdatesOnStartup}
       onchange={saveStartupUpdatePreference}
-      disabled={savingUpdatePreference || installing}
+      disabled={saving || installing}
     />
   </label>
-  {#if updatePreferenceError}
-    <p class="muted" role="alert">{t('設定を保存できませんでした。', 'Could not save the setting.')} {updatePreferenceError}</p>
-  {/if}
   <div role="status">
     {#if updateError}
       <p class="muted">{updateError}</p>
@@ -325,9 +303,11 @@
   .dialog-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; gap: 10px; margin-top: 12px; }
   fieldset { margin: 0; padding: 0; border: 0; }
   .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; border-bottom: 1px solid var(--line); }
+  .setting-label { display: flex; align-items: baseline; flex: 1 1 auto; min-width: 0; gap: 8px; white-space: nowrap; }
+  .setting-label label { flex: 0 0 auto; }
+  .setting-description { min-width: 0; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; }
   .setting input[type="text"], .setting select { width: min(205px, 48%); }
   .setting input[type="number"] { width: 76px; }
   .threshold { white-space: nowrap; }
-  .tip { margin: 12px 0 16px; }
-  .actions { display: flex; align-items: center; gap: 14px; }
+  .save-error { color: var(--low); font-size: 12px; }
 </style>
