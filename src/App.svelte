@@ -15,6 +15,7 @@
   let batteryHistory = $state<BatteryPoint[]>([]);
   let batteryHistoryRevision = 0;
   let batteryRange = $state(24 * 60 * 60 * 1000);
+  let showBatteryMv = $state(false);
   let systemDark = $state(false);
   let error = $state('');
   let startupUpdate = $state<UpdateCheck>();
@@ -57,9 +58,12 @@
   let t = $derived(translate(language));
   let dark = $derived(settings?.theme === 'dark' || (settings?.theme !== 'light' && systemDark));
   let missing = $derived(t('未取得', 'Unavailable'));
-  let chartHistory = $derived(
-    status?.mock ? mockBatteryHistory(batteryRange, status.sides) : batteryHistory,
-  );
+  let chartHistory = $derived(status?.mock ? mockBatteryHistory(batteryRange, status.sides) : batteryHistory);
+  function voltage(percent: number): number {
+    const min = settings?.batteryMinMv ?? 3300;
+    const max = settings?.batteryMaxMv ?? 4200;
+    return Math.round(min + (max - min) * percent / 100);
+  }
   let hasBatteryHistory = $derived(chartHistory.length > 0);
   let displaySides = $derived(
     settings?.swapSides ? [...(status?.sides ?? [])].reverse() : status?.sides ?? [],
@@ -246,7 +250,9 @@
               {#if side.battery === null}
                 <span class="no-reading">{missing}</span>
               {:else}
-                <strong>{side.battery}<span>%</span></strong>
+                <strong onmouseenter={() => showBatteryMv = true} onmouseleave={() => showBatteryMv = false}>
+                  {showBatteryMv ? voltage(side.battery) : side.battery}<span>{showBatteryMv ? ' mV' : '%'}</span>
+                </strong>
                 {#if side.connected !== true}<small>{t('前回値', 'Cached')}</small>{/if}
               {/if}
             </div>
@@ -268,17 +274,19 @@
     <section class="panel graph">
       <div class="section-heading">
         <h2>{t('バッテリー残量の推移', 'Battery history')}</h2>
-        <label class="range-select">
-          <span>{t('表示期間', 'Range')}</span>
-          <select bind:value={batteryRange}>
-            {#each batteryRanges as range (range.duration)}
-              <option value={range.duration}>{t(range.label[0], range.label[1])}</option>
-            {/each}
-          </select>
-        </label>
+        <div class="graph-controls">
+          <label class="range-select">
+            <span>{t('表示期間', 'Range')}</span>
+            <select bind:value={batteryRange}>
+              {#each batteryRanges as range (range.duration)}
+                <option value={range.duration}>{t(range.label[0], range.label[1])}</option>
+              {/each}
+            </select>
+          </label>
+        </div>
       </div>
       {#if hasBatteryHistory}
-        <BatteryChart history={chartHistory} {language} {dark} swapSides={settings?.swapSides ?? false} rangeMs={batteryRange} />
+        <BatteryChart history={chartHistory} {language} {dark} swapSides={settings?.swapSides ?? false} rangeMs={batteryRange} minMv={settings?.batteryMinMv ?? 3300} maxMv={settings?.batteryMaxMv ?? 4200} />
       {:else}
         <div class="empty">{t('バッテリーデータがありません', 'No battery history yet')}</div>
       {/if}

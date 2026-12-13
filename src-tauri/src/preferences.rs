@@ -49,6 +49,8 @@ pub struct Preferences {
     pub notifications: bool,
     pub swap_sides: bool,
     pub low_threshold: u8,
+    pub battery_min_mv: u16,
+    pub battery_max_mv: u16,
     pub theme: Theme,
     pub language: Language,
     pub studio_rssi: bool,
@@ -63,6 +65,8 @@ impl Default for Preferences {
             notifications: true,
             swap_sides: false,
             low_threshold: 20,
+            battery_min_mv: 3300,
+            battery_max_mv: 4200,
             theme: Theme::System,
             language: Language::Ja,
             studio_rssi: true,
@@ -83,6 +87,12 @@ impl Preferences {
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         settings.low_threshold = settings.low_threshold.clamp(1, 100);
+        settings.battery_min_mv = settings.battery_min_mv.clamp(1, 10_000);
+        settings.battery_max_mv = settings.battery_max_mv.clamp(1, 10_000);
+        if settings.battery_min_mv >= settings.battery_max_mv {
+            settings.battery_min_mv = 3300;
+            settings.battery_max_mv = 4200;
+        }
         if let Ok(enabled) = app.autolaunch().is_enabled() {
             settings.autostart = enabled;
         }
@@ -92,6 +102,12 @@ impl Preferences {
     pub fn save(&mut self, app: &AppHandle, previous: &Self) -> Result<(), String> {
         if !(1..=100).contains(&self.low_threshold) {
             return Err("Battery threshold must be between 1 and 100".into());
+        }
+        if !(1..=10_000).contains(&self.battery_min_mv)
+            || !(1..=10_000).contains(&self.battery_max_mv)
+            || self.battery_min_mv >= self.battery_max_mv
+        {
+            return Err("Battery voltage range must satisfy 1 <= min < max <= 10000 mV".into());
         }
         self.studio_port = self.studio_port.trim().to_owned();
         let store = app

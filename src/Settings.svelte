@@ -188,6 +188,15 @@
       <label for="threshold">{t('低残量の閾値', 'Low battery threshold')}</label>
       <span class="threshold"><input id="threshold" type="number" min="1" max="100" required bind:value={draft.lowThreshold} /> %</span>
     </div>
+    <div class="setting">
+      <label for="battery-max">{t('バッテリー最大電圧', 'Battery maximum voltage')}</label>
+      <span class="threshold"><input id="battery-max" type="number" min="1" max="10000" required bind:value={draft.batteryMaxMv} /> mV</span>
+    </div>
+    <div class="setting">
+      <label for="battery-min">{t('バッテリー最小電圧', 'Battery minimum voltage')}</label>
+      <span class="threshold"><input id="battery-min" type="number" min="1" max="10000" required bind:value={draft.batteryMinMv} /> mV</span>
+    </div>
+    <p class="muted tip">{t('残量0%と100%に対応する電圧を設定します。', 'Set the voltages that correspond to 0% and 100%.')}</p>
     <label class="setting">
       <span>{t('左右を入れ替える', 'Swap left and right')}</span>
       <input type="checkbox" bind:checked={draft.swapSides} onchange={saveSwapSides} />

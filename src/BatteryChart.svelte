@@ -3,12 +3,14 @@
   import 'uplot/dist/uPlot.min.css';
   import type { BatteryPoint, Language } from './types';
 
-  let { history, language, dark, swapSides, rangeMs }: {
+  let { history, language, dark, swapSides, rangeMs, minMv, maxMv }: {
     history: BatteryPoint[];
     language: Language;
     dark: boolean;
     swapSides: boolean;
     rangeMs: number;
+    minMv: number;
+    maxMv: number;
   } = $props();
 
   let host: HTMLDivElement = $state()!;
@@ -89,11 +91,43 @@
     const ink = dark ? '#9db4c3' : '#4d6473';
     const grid = dark ? '#274151' : '#dbe5eb';
     const longRange = rangeMs >= 90 * 24 * 60 * 60 * 1_000;
+    let voltageAxisHovered = false;
+    const tooltip = document.createElement('div');
+    tooltip.className = 'chart-tooltip';
+    tooltip.style.display = 'none';
     const chart = new uPlot({
       width: Math.max(host.clientWidth, 250),
       height: 220,
       legend: { show: false },
       cursor: { drag: { x: false, y: false }, points: { size: 6 } },
+      hooks: {
+        setCursor: [(chart) => {
+          const index = chart.cursor.idx;
+          if (index === null || index === undefined) {
+            tooltip.style.display = 'none';
+            return;
+          }
+          const at = chart.data[0][index];
+          const left = chart.data[1][index];
+          const right = chart.data[2][index];
+          const format = (value: number | null | undefined) => value === null || value === undefined
+            ? (language === 'ja' ? '未取得' : 'Unavailable')
+            : `${value}% (${Math.round(minMv + (maxMv - minMv) * value / 100)} mV)`;
+          const timestamp = typeof at === 'number'
+            ? new Date(at * 1_000).toLocaleString(language === 'ja' ? 'ja-JP' : 'en-US', {
+              year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+            })
+            : '';
+          const leftLabel = language === 'ja' ? '左' : 'Left';
+          const rightLabel = language === 'ja' ? '右' : 'Right';
+          tooltip.textContent = `${timestamp}\n${leftLabel}: ${format(left)}\n${rightLabel}: ${format(right)}`;
+          tooltip.style.display = 'block';
+          const leftPx = (chart.cursor.left ?? 0) + 12;
+          const topPx = (chart.cursor.top ?? 0) + 12;
+          tooltip.style.left = `${Math.max(6, Math.min(leftPx, chart.over.clientWidth - tooltip.offsetWidth - 6))}px`;
+          tooltip.style.top = `${Math.max(6, Math.min(topPx, chart.over.clientHeight - tooltip.offsetHeight - 6))}px`;
+        }],
+      },
       scales: { y: { range: [0, 100] } },
       axes: [
         {
@@ -107,8 +141,11 @@
           stroke: ink,
           grid: { stroke: grid },
           ticks: { stroke: grid },
-          size: 46,
-          values: (_plot, ticks) => ticks.map((value) => `${value}%`),
+          side: 3,
+          size: 68,
+          values: (_plot, ticks) => ticks.map((value) => voltageAxisHovered
+            ? `${Math.round(minMv + (maxMv - minMv) * value / 100)} mV`
+            : `${value}%`),
         },
       ],
       series: [
@@ -117,13 +154,28 @@
         { label: right, stroke: dark ? '#72b9ff' : '#236dc1', width: 2, spanGaps: false },
       ],
     }, [[], [], []], host);
+    chart.over.append(tooltip);
     plot = chart;
+    const yAxis = chart.root.querySelectorAll<HTMLElement>('.u-axis')[1];
+    const showVoltageAxis = () => {
+      voltageAxisHovered = true;
+      chart.redraw(true, true);
+    };
+    const showPercentAxis = () => {
+      voltageAxisHovered = false;
+      chart.redraw(true, true);
+    };
+    yAxis?.addEventListener('mouseenter', showVoltageAxis);
+    yAxis?.addEventListener('mouseleave', showPercentAxis);
     const observer = new ResizeObserver(() => {
       chart.setSize({ width: Math.max(host.clientWidth, 250), height: 220 });
     });
     observer.observe(host);
     return () => {
       observer.disconnect();
+      tooltip.remove();
+      yAxis?.removeEventListener('mouseenter', showVoltageAxis);
+      yAxis?.removeEventListener('mouseleave', showPercentAxis);
       chart.destroy();
       plot = undefined;
     };
@@ -146,4 +198,19 @@
 
 <style>
   .chart { min-width: 0; width: 100%; }
+  :global(.chart-tooltip) {
+    position: absolute;
+    z-index: 10;
+    padding: 6px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 3px 12px rgb(0 0 0 / 18%);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-line;
+    pointer-events: none;
+  }
 </style>

@@ -9,6 +9,8 @@ export interface Preferences {
   notifications: boolean;
   swapSides: boolean;
   lowThreshold: number;
+  batteryMinMv: number;
+  batteryMaxMv: number;
   theme: Theme;
   language: Language;
   studioRssi: boolean;
