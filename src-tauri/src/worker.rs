@@ -1,16 +1,14 @@
 use crate::{
-    battery_history::BatteryPoint,
-    cdc::Target,
+    battery_history::{encode_id, BatteryHistory, BatteryPoint},
     device::{discover, Battery, Dongle, ReadError, Report, ReportError, UsbStatus},
     manager::DeviceManager,
     model::{now_ms, Monitor, Sample},
-    preferences::Preferences,
-    rssi::{DiagnosticStatus, RssiSource},
+    rssi::DiagnosticStatus,
     Shared, WINDOW,
 };
 use hidapi::HidApi;
 use std::{
-    ffi::CString,
+    collections::BTreeMap,
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
@@ -18,19 +16,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt as _;
 
 const HID_INTERVAL: Duration = Duration::from_secs(5);
-const SEARCH_INTERVAL: Duration = Duration::from_secs(8);
 const RSSI_BACKGROUND: Duration = Duration::from_secs(15);
 
-#[derive(PartialEq)]
-enum Identity {
-    Serial(String),
-    Path(CString),
-}
-
 struct Connection {
-    api: Option<HidApi>,
-    active: Option<Dongle>,
-    identity: Option<Identity>,
+    monitor: Monitor,
     next_rssi: Instant,
     battery: [Battery; 2],
     battery_ready: [bool; 2],
@@ -43,11 +32,9 @@ struct Connection {
 }
 
 impl Connection {
-    fn new() -> Self {
+    fn new(mock: bool) -> Self {
         Self {
-            api: None,
-            active: None,
-            identity: None,
+            monitor: Monitor::new(mock),
             next_rssi: Instant::now(),
             battery: [Battery::default(); 2],
             battery_ready: [false; 2],
@@ -63,44 +50,10 @@ impl Connection {
     fn update(
         &mut self,
         app: &AppHandle,
-        shared: &Shared,
-        preferences: &Preferences,
-    ) -> (Option<Sample>, Duration) {
-        let report = match self.active.as_ref() {
-            Some(dongle) => dongle.read().map_err(|error| match error {
-                ReadError::Io => UsbStatus::Disconnected,
-                ReadError::Protocol(ReportError::Version) => UsbStatus::Unsupported,
-                ReadError::Protocol(_) => UsbStatus::Unavailable,
-            }),
-            None => self.search(shared),
-        };
-        let report = match report {
-            Ok(report) => report,
-            Err(status) => {
-                if self.last_history.is_some_and(|previous| {
-                    previous.iter().any(|side| side.connected == Some(true))
-                }) {
-                    let point = BatteryPoint {
-                        at: now_ms(),
-                        left: None,
-                        right: None,
-                    };
-                    if shared.battery_history.record(point, false) {
-                        let _ = app.emit_to(WINDOW, "battery-history-update", vec![point]);
-                        self.last_history = Some([Battery::default(); 2]);
-                        self.last_history_at = Instant::now();
-                    }
-                }
-                self.active = None;
-                app.state::<DeviceManager>().select(None);
-                self.next_rssi = Instant::now();
-                return (
-                    shared.monitor.lock().unwrap().disconnected(status),
-                    SEARCH_INTERVAL,
-                );
-            }
-        };
-
+        id: &str,
+        history: Option<&BatteryHistory>,
+        report: Report,
+    ) {
         let instant = Instant::now();
         // Accumulate fresh HID values every five seconds and publish their one-minute mean.
         let link_changed = self
@@ -163,7 +116,7 @@ impl Connection {
                 }
             }
         }
-        shared.monitor.lock().unwrap().report(Report {
+        self.monitor.report(Report {
             sides: self.battery,
             ..report
         });
@@ -195,8 +148,8 @@ impl Connection {
             let persist = self
                 .last_persist_at
                 .is_none_or(|last| instant.duration_since(last) >= Duration::from_secs(5 * 60));
-            if shared.battery_history.record(point, persist) {
-                let _ = app.emit_to(WINDOW, "battery-history-update", vec![point]);
+            if history.is_some_and(|history| history.record(point, persist)) {
+                let _ = app.emit_to(WINDOW, "battery-history-update", (id, vec![point]));
                 self.last_history = Some(current_history);
                 self.last_history_at = instant;
                 if persist {
@@ -204,27 +157,16 @@ impl Connection {
                 }
             }
         }
+    }
 
-        let dongle = self
-            .active
-            .as_ref()
-            .expect("successful reading requires a dongle");
-        let mut manager = app.state::<DeviceManager>().inner().clone();
-        let selected = manager.select(dongle.serial.as_ref().map(|serial| Target {
-            serial: serial.clone(),
-            port: (!preferences.studio_port.is_empty()).then(|| preferences.studio_port.clone()),
-        }));
-
-        if !preferences.studio_rssi {
+    fn request_rssi(&mut self, report: &Report, has_window: bool, enabled: bool) -> bool {
+        let instant = Instant::now();
+        if !enabled {
             self.next_rssi = instant;
-            let point = shared.monitor.lock().unwrap().rssi(
-                DiagnosticStatus::Disabled,
-                [None; 2],
-                now_ms(),
-            );
-            return (point, HID_INTERVAL);
+            self.monitor
+                .rssi(DiagnosticStatus::Disabled, [None; 2], now_ms());
+            return false;
         }
-        let has_window = app.get_webview_window(WINDOW).is_some();
         if instant >= self.next_rssi
             || (has_window && self.next_rssi.saturating_duration_since(instant) >= HID_INTERVAL)
         {
@@ -234,84 +176,172 @@ impl Connection {
                 } else {
                     RSSI_BACKGROUND
                 };
-            let reading = if selected {
-                manager.read(dongle, &report)
-            } else {
-                Err(DiagnosticStatus::Deferred)
-            };
-            let mut monitor = shared.monitor.lock().unwrap();
-            let point = match reading {
-                Ok(observation) => {
-                    monitor.rssi(DiagnosticStatus::Available, observation.sides, now_ms())
-                }
-                Err(DiagnosticStatus::Deferred) => {
-                    self.next_rssi = instant + HID_INTERVAL;
-                    None
-                }
-                Err(status) => monitor.rssi(status, [None; 2], now_ms()),
-            };
-            return (point, HID_INTERVAL);
+            return true;
         }
-        let point = if report
+        if report
             .sides
             .iter()
             .all(|side| side.connected == Some(false) || side.configured == Some(false))
         {
-            let mut monitor = shared.monitor.lock().unwrap();
-            let diagnostics = monitor.status.diagnostics;
-            monitor.rssi(diagnostics, [None; 2], now_ms())
-        } else {
-            None
-        };
-        (point, HID_INTERVAL)
-    }
-
-    fn search(&mut self, shared: &Shared) -> Result<Report, UsbStatus> {
-        if self.api.is_none() {
-            self.api = Some(HidApi::new().map_err(|_| UsbStatus::Unavailable)?);
+            self.monitor
+                .rssi(self.monitor.status.diagnostics, [None; 2], now_ms());
         }
-        let (dongle, report) = discover(self.api.as_mut().unwrap())?;
-        let identity = dongle
-            .serial
-            .clone()
-            .map_or_else(|| Identity::Path(dongle.path.clone()), Identity::Serial);
-        if self.identity.as_ref() != Some(&identity) {
-            shared.monitor.lock().unwrap().reset();
-            self.identity = Some(identity);
-        }
-        self.battery = [Battery::default(); 2];
-        self.battery_ready = [false; 2];
-        self.next_battery = Instant::now() + Duration::from_secs(60);
-        self.battery_sum = [0; 2];
-        self.battery_samples = [0; 2];
-        self.last_history = None;
-        self.last_history_at = Instant::now();
-        self.last_persist_at = None;
-        self.active = Some(dongle);
-        Ok(report)
+        false
     }
 }
 
-pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool) {
+impl Shared {
+    fn ensure_history(&self, id: &str) -> std::io::Result<BatteryHistory> {
+        let mut histories = self.histories.lock().unwrap();
+        if let Some(history) = histories.get(id) {
+            return Ok(history.clone());
+        }
+        let history = BatteryHistory::start(self.history_dir.join(encode_id(id)))?;
+        histories.insert(id.to_owned(), history.clone());
+        Ok(history)
+    }
+}
+
+pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, multi: bool) {
     if !mock {
         HidApi::disable_device_discovery();
     }
     let shared = app.state::<Shared>();
-    let mut connection = Connection::new();
+    let main = app.state::<DeviceManager>();
+    let mut api = None;
+    let mut active = BTreeMap::<String, Dongle>::new();
+    let mut connections = BTreeMap::<String, Connection>::new();
     let mut step = 0;
+    let mut first = None;
+    let mut snapshot = shared.snapshot.lock().unwrap().clone();
     loop {
-        let preferences = shared.preferences.lock().unwrap().clone();
-        let previous = shared.monitor.lock().unwrap().status;
-        let (point, delay) = if mock {
-            let mut monitor = shared.monitor.lock().unwrap();
-            let point = mock_tick(&mut monitor, step, preferences.studio_rssi, mock_single);
-            step = (step + 1) % 40;
-            (point, Duration::from_secs(2))
+        let started = Instant::now();
+
+        let mut reports = BTreeMap::new();
+        let mut status = UsbStatus::Disconnected;
+        if mock {
+            connections
+                .entry("Mock-A".into())
+                .or_insert_with(|| Connection::new(true));
+            if multi {
+                connections
+                    .entry("Mock-B".into())
+                    .or_insert_with(|| Connection::new(true));
+            }
         } else {
-            connection.update(&app, &shared, &preferences)
+            if api.is_none() {
+                api = HidApi::new().ok()
+            }
+            let mut order = Vec::new();
+            status = api.as_mut().map_or(UsbStatus::Unavailable, |api| {
+                discover(api, &mut active, &mut order)
+            });
+            active.retain(|id, dongle| match dongle.read() {
+                Ok(report) => {
+                    reports.insert(id.clone(), report);
+                    true
+                }
+                Err(error) => {
+                    match error {
+                        ReadError::Protocol(ReportError::OtherRole) => {}
+                        ReadError::Protocol(ReportError::Version) => {
+                            status = UsbStatus::Unsupported
+                        }
+                        _ => status = UsbStatus::Unavailable,
+                    }
+                    false
+                }
+            });
+            connections.retain(|id, _| {
+                if active.contains_key(id) {
+                    return true;
+                }
+                let point = BatteryPoint {
+                    at: now_ms(),
+                    left: None,
+                    right: None,
+                };
+                if let Ok(history) = shared.history(id) {
+                    history.record(point, true);
+                    let _ = app.emit_to(WINDOW, "battery-history-update", (id, vec![point]));
+                }
+                false
+            });
+            if snapshot.first.is_none() {
+                if first.is_none() {
+                    let detected = order.iter().find(|id| reports.contains_key(*id));
+                    match crate::battery_history::first_device(
+                        &shared.history_dir,
+                        detected.map(String::as_str),
+                    ) {
+                        Ok(id) => first = id,
+                        Err(e) => eprintln!("first dongle: {e}"),
+                    }
+                }
+                if let Some(id) = &first {
+                    match shared
+                        .ensure_history(id)
+                        .and_then(|history| history.import_legacy())
+                    {
+                        Ok(()) => snapshot.first = Some(id.clone()),
+                        Err(e) => eprintln!("legacy history {id}: {e}"),
+                    }
+                }
+            }
+            for id in active.keys() {
+                connections
+                    .entry(id.clone())
+                    .or_insert_with(|| Connection::new(false));
+                if let Err(e) = shared.ensure_history(id) {
+                    eprintln!("history {id}: {e}")
+                }
+            }
+        }
+        snapshot.fallback.usb = status;
+        let has_window = app.get_webview_window(WINDOW).is_some();
+        let mut pending = Vec::new();
+        let settings = {
+            let settings = shared.preferences.lock().unwrap();
+            let mut ports = shared.ports.lock().unwrap();
+            ports.serials = active
+                .iter()
+                .map(|(id, d)| (id.clone(), d.serial.clone()))
+                .collect();
+            ports.route(&main, &settings);
+            let primary = settings.primary_id(active.keys().next());
+            // Queue observations while the editor target cannot change.
+            for (id, report) in &reports {
+                let connection = connections.get_mut(id).unwrap();
+                if connection.request_rssi(report, has_window, settings.studio_rssi) {
+                    let manager = if *id == primary {
+                        Some(main.inner())
+                    } else {
+                        ports.secondary.get(id)
+                    };
+                    if let Some(manager) = manager {
+                        pending.push((
+                            id.clone(),
+                            manager.observe(report.sides.map(|side| side.configured)),
+                        ));
+                    }
+                }
+            }
+            settings.clone()
         };
-        let (update, status, alerts) = {
-            let mut monitor = shared.monitor.lock().unwrap();
+        for (id, connection) in &mut connections {
+            let preferences = settings.for_device(id);
+            if mock {
+                mock_tick(
+                    &mut connection.monitor,
+                    step,
+                    preferences.studio_rssi,
+                    mock_single || id == "Mock-B",
+                );
+            } else {
+                let history = shared.history(id).ok();
+                connection.update(&app, id, history.as_ref(), reports[id]);
+            }
+            let monitor = &mut connection.monitor;
             let alerts = monitor.low_battery(
                 preferences.notifications,
                 preferences.low_threshold,
@@ -321,41 +351,74 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool) {
                     connection.battery_ready
                 },
             );
-            let update =
-                (previous != monitor.status || point.is_some()).then(|| monitor.advance(point));
-            (update, monitor.status, alerts)
-        };
-        crate::desktop::refresh(&app, status, &preferences);
-        if let Some(update) = update {
-            if app.get_webview_window(WINDOW).is_some() {
-                let _ = app.emit_to(WINDOW, "monitor-update", update);
-            }
-        }
-        for (index, alert) in alerts.into_iter().enumerate() {
-            if let Some(level) = alert {
-                let language = preferences.language;
-                let display_index = if preferences.swap_sides {
-                    1 - index
-                } else {
-                    index
-                };
-                let side = if display_index == 0 {
-                    language.text("左", "Left")
-                } else {
-                    language.text("右", "Right")
-                };
-                let title = language.text("キーボードのバッテリー残量低下", "Keyboard battery low");
-                if let Err(error) = app
-                    .notification()
-                    .builder()
-                    .title(title)
-                    .body(format!("{side} · {level}%"))
-                    .show()
-                {
-                    eprintln!("notification: {error}");
+            for (index, alert) in alerts.into_iter().enumerate() {
+                if let Some(level) = alert {
+                    let language = preferences.language;
+                    let display_index = if preferences.swap_sides
+                        && monitor.status.sides[1].configured != Some(false)
+                    {
+                        1 - index
+                    } else {
+                        index
+                    };
+                    let side = if display_index == 0 {
+                        language.text("左", "Left")
+                    } else {
+                        language.text("右", "Right")
+                    };
+                    let title =
+                        language.text("キーボードのバッテリー残量低下", "Keyboard battery low");
+                    if let Err(error) = app
+                        .notification()
+                        .builder()
+                        .title(title)
+                        .body(format!("nemu-link Dongle ({id}) · {side} · {level}%"))
+                        .show()
+                    {
+                        eprintln!("notification: {error}");
+                    }
                 }
             }
         }
+        for (id, receive) in pending {
+            let monitor = &mut connections.get_mut(&id).unwrap().monitor;
+            match receive() {
+                Ok(observation) => {
+                    monitor.rssi(DiagnosticStatus::Available, observation.sides, now_ms())
+                }
+                Err(DiagnosticStatus::Deferred) => None,
+                Err(status) => monitor.rssi(status, [None; 2], now_ms()),
+            };
+        }
+        snapshot.devices = connections
+            .iter()
+            .map(|(id, c)| (id.clone(), c.monitor.status))
+            .collect();
+        step = (step + 1) % 40;
+        snapshot.histories = shared.histories.lock().unwrap().keys().cloned().collect();
+        let changed = {
+            let mut previous = shared.snapshot.lock().unwrap();
+            let changed = previous.first != snapshot.first
+                || previous.devices != snapshot.devices
+                || previous.histories != snapshot.histories
+                || previous.fallback != snapshot.fallback;
+            if changed {
+                snapshot.revision += 1;
+                *previous = snapshot.clone();
+            }
+            changed
+        };
+        let latest = shared.preferences.lock().unwrap().clone();
+        crate::desktop::refresh(&app, &snapshot, &latest);
+        if changed && app.get_webview_window(WINDOW).is_some() {
+            let _ = app.emit_to(WINDOW, "monitor-update", &snapshot);
+        }
+        let delay = if mock {
+            Duration::from_secs(2)
+        } else {
+            HID_INTERVAL
+        }
+        .saturating_sub(started.elapsed());
         if !matches!(
             stop.recv_timeout(delay),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)

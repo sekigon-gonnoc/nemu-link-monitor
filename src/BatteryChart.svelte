@@ -1,19 +1,20 @@
 <script lang="ts">
   import uPlot from 'uplot';
   import 'uplot/dist/uPlot.min.css';
-  import type { BatteryPoint, Language } from './types';
+  import type { BatteryPoint, Language, ChartGroup } from './types';
 
-  let { history, language, dark, singleKeyboard, swapSides, rangeMs, minMv, maxMv }: {
-    history: BatteryPoint[];
+  let { groups, language, dark, rangeMs }: {
+    groups: ChartGroup[];
     language: Language;
     dark: boolean;
-    singleKeyboard: boolean;
-    swapSides: boolean;
     rangeMs: number;
-    minMv: number;
-    maxMv: number;
   } = $props();
 
+  type Line = { label: string; color: string; min: number; max: number };
+  let configuration = $derived(JSON.stringify(groups.flatMap(group => group.lines.map(line => ({
+    label: line.label, color: line.color,
+    min: group.profile.batteryMinMv, max: group.profile.batteryMaxMv,
+  })))));
   let host: HTMLDivElement = $state()!;
   let plot: uPlot | undefined;
 
@@ -60,38 +61,14 @@
     return sampled;
   }
 
-  function data(
-    points: BatteryPoint[],
-    range: number,
-    swap: boolean,
-    maxPoints: number,
-  ): { aligned: uPlot.AlignedData; start: number; end: number } | undefined {
-    const latest = points.at(-1);
-    if (!latest) return undefined;
-    const end = latest.at / 1_000;
-    const start = end - range / 1_000;
-    const visible = downsample(
-      points.filter((point) => point.at / 1_000 >= start && point.at / 1_000 <= end),
-      maxPoints,
-    );
-    return {
-      aligned: [
-        visible.map((point) => point.at / 1_000),
-        visible.map((point) => point[swap ? 'right' : 'left']),
-        visible.map((point) => point[swap ? 'left' : 'right']),
-      ],
-      start,
-      end,
-    };
-  }
-
   $effect(() => {
     if (!host) return;
-    const left = language === 'ja' ? '左' : 'Left';
-    const right = language === 'ja' ? '右' : 'Right';
+    const lines: Line[] = JSON.parse(configuration);
+    const { min: minMv, max: maxMv } = lines[0];
+    const commonRange = lines.every(line => line.min === minMv && line.max === maxMv);
     const ink = dark ? '#9db4c3' : '#4d6473';
     const grid = dark ? '#274151' : '#dbe5eb';
-    const longRange = rangeMs >= 90 * 24 * 60 * 60 * 1_000;
+
     let voltageAxisHovered = false;
     const tooltip = document.createElement('div');
     tooltip.className = 'chart-tooltip';
@@ -109,21 +86,23 @@
             return;
           }
           const at = chart.data[0][index];
-          const left = chart.data[1][index];
-          const right = chart.data[2][index];
-          const format = (value: number | null | undefined) => value === null || value === undefined
-            ? (language === 'ja' ? '未取得' : 'Unavailable')
-            : `${value}% (${Math.round(minMv + (maxMv - minMv) * value / 100)} mV)`;
           const timestamp = typeof at === 'number'
             ? new Date(at * 1_000).toLocaleString(language === 'ja' ? 'ja-JP' : 'en-US', {
               year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
             })
             : '';
-          const leftLabel = singleKeyboard ? (language === 'ja' ? 'キーボード' : 'Keyboard') : (language === 'ja' ? '左' : 'Left');
-          const rightLabel = language === 'ja' ? '右' : 'Right';
-          tooltip.textContent = singleKeyboard
-            ? `${timestamp}\n${leftLabel}: ${format(left)}`
-            : `${timestamp}\n${leftLabel}: ${format(left)}\n${rightLabel}: ${format(right)}`;
+          const rows = lines.map(({ label, min, max }, i) => {
+            // uPlot.join leaves undefined at other devices' timestamps. Never cross an explicit disconnect.
+            const values = chart.data[i + 1];
+            let j = index;
+            while (j > 0 && values[j] === undefined) j--;
+            const value = values[j];
+            const reading = value == null || at - chart.data[0][j] > 360
+              ? (language === 'ja' ? '未取得' : 'Unavailable')
+              : `${value}% (${Math.round(min + (max - min) * value / 100)} mV)`;
+            return `${label}: ${reading}`;
+          });
+          tooltip.textContent = [timestamp, ...rows].join('\n');
           tooltip.style.display = 'block';
           const leftPx = (chart.cursor.left ?? 0) + 12;
           const topPx = (chart.cursor.top ?? 0) + 12;
@@ -151,17 +130,15 @@
             : `${value}%`),
         },
       ],
-      series: [
-        {},
-        { label: left, stroke: dark ? '#69e0ba' : '#087f6a', width: 2, spanGaps: false },
-        { label: right, stroke: dark ? '#72b9ff' : '#236dc1', width: 2, spanGaps: false },
-      ],
-    }, [[], [], []], host);
+      series: [{}, ...lines.map(line => ({
+        label: line.label, stroke: line.color, width: 2, spanGaps: false,
+      }))],
+    }, [[], ...lines.map(() => [])], host);
     chart.over.append(tooltip);
     plot = chart;
     const yAxis = chart.root.querySelectorAll<HTMLElement>('.u-axis')[1];
     const showVoltageAxis = () => {
-      voltageAxisHovered = true;
+      voltageAxisHovered = commonRange;
       chart.redraw(true, true);
     };
     const showPercentAxis = () => {
@@ -185,15 +162,15 @@
   });
 
   $effect(() => {
-    if (host && language && typeof dark === 'boolean') {
-      const range = data(history, rangeMs, swapSides, Math.max(host.clientWidth * 2, 500));
-      if (range) {
-        plot?.setData(range.aligned);
-        plot?.setScale('x', { min: range.start, max: range.end });
-      } else {
-        plot?.setData([[], [], []]);
-      }
-    }
+    if (!host || !configuration || !language || typeof dark !== 'boolean') return;
+    const end = Math.max(...groups.map(group => group.points.at(-1)!.at));
+    const start = end - rangeMs;
+    const tables = groups.map(({ points, lines }): uPlot.AlignedData => {
+      const visible = downsample(points.filter(p => p.at >= start), Math.max(host.clientWidth * 2, 500));
+      return [visible.map(p => p.at / 1000), ...lines.map(line => visible.map(p => p[line.key]))];
+    });
+    plot?.setData(uPlot.join(tables));
+    plot?.setScale('x', { min: start / 1000, max: end / 1000 });
   });
 </script>
 

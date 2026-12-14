@@ -51,7 +51,7 @@ impl Icon {
                 None => Meter::Missing,
             }
         });
-        if preferences.swap_sides {
+        if preferences.swap_sides && status.sides[1].configured != Some(false) {
             meters.swap(0, 1);
         }
         Self {
@@ -165,7 +165,7 @@ impl Presentation {
             } else {
                 l.text("右", "Right")
             };
-            let source = if settings.swap_sides {
+            let source = if settings.swap_sides && status.sides[1].configured != Some(false) {
                 1 - index
             } else {
                 index
@@ -190,7 +190,7 @@ impl Presentation {
             } else {
                 l.text("右", "Right")
             };
-            let source = if settings.swap_sides {
+            let source = if settings.swap_sides && status.sides[1].configured != Some(false) {
                 1 - index
             } else {
                 index
@@ -293,7 +293,15 @@ impl Tray {
                 "details" => open(app, "details"),
                 "settings" => open(app, "settings"),
                 "studio" => crate::bridge::open(app),
-                "release-cdc" => app.state::<DeviceManager>().toggle_release(),
+                "release-cdc" => {
+                    let managers = app.state::<crate::Shared>();
+                    let mut ports = managers.ports.lock().unwrap();
+                    ports.released = !ports.released;
+                    app.state::<DeviceManager>().set_release(ports.released);
+                    for manager in ports.secondary.values() {
+                        manager.set_release(ports.released)
+                    }
+                }
                 "quit" => app.exit(0),
                 _ => {}
             })
@@ -376,12 +384,21 @@ fn release_label(language: Language, released: bool) -> &'static str {
     }
 }
 
-pub fn refresh(app: &AppHandle, status: Status, settings: &Preferences) {
+pub fn refresh(app: &AppHandle, snapshot: &crate::Snapshot, settings: &Preferences) {
+    let id = settings.primary_id(snapshot.devices.keys().next());
+    let status = snapshot
+        .devices
+        .get(&id)
+        .copied()
+        .unwrap_or(snapshot.fallback);
+    let mut presentation = Presentation::new(status, &settings.for_device(&id));
+    if !id.is_empty() {
+        presentation.lines[0] = format!("nemu-link Dongle ({id}) · {}", presentation.lines[0]);
+        presentation.tooltip = format!("nemu-link Dongle ({id})\n{}", presentation.tooltip);
+    }
+
     if let Some(tray) = app.try_state::<Tray>() {
-        tray.refresh(
-            Presentation::new(status, settings),
-            app.state::<DeviceManager>().is_released(),
-        );
+        tray.refresh(presentation, app.state::<DeviceManager>().is_released());
     }
 }
 

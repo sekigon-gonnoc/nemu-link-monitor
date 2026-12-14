@@ -95,3 +95,10 @@ p.muted { margin-bottom: 8px; }
   .graph .section-heading { align-items: flex-start; flex-direction: column; }
   .graph-controls { justify-content: flex-start; }
 }
+
+.device-status { margin-bottom: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.legend { flex-wrap: wrap; }
+.keyboard:only-child { grid-column: 1 / -1; }
+.meter.low div { background: var(--low); }
+.settings select { max-width: 55%; }
+.settings h2, .legend span { overflow-wrap: anywhere; }

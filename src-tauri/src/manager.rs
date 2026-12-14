@@ -1,7 +1,7 @@
 use crate::{
     cdc::{self, response, Link, Request, Response, Target},
-    device::{Dongle, Report, PID, VID},
-    rssi::{DiagnosticStatus, Readings, RssiSource},
+    device::{PID, VID},
+    rssi::{DiagnosticStatus, Readings},
     studio::{allocate_id, probe, Diagnostics},
 };
 use prost::Message;
@@ -47,7 +47,7 @@ enum Command {
     Attach(Channel<Event>, ResultSender<SessionInfo>),
     Send(u64, Request, ResultSender<()>),
     Detach(Option<u64>),
-    ToggleRelease,
+    SetRelease(bool),
     Exit,
 }
 
@@ -72,8 +72,22 @@ impl DeviceManager {
         self.commands.try_send(Command::Select(target)).is_ok()
     }
 
-    pub fn observe(&self, configured: [Option<bool>; 2]) -> Readings {
-        self.request(|answer| Command::Observe { configured, answer })
+    // Enqueue all dongles before waiting, with one deadline per polling cycle.
+    pub fn observe(&self, configured: [Option<bool>; 2]) -> impl FnOnce() -> Readings + use<> {
+        let (answer, result) = mpsc::channel();
+        let queued = self
+            .commands
+            .try_send(Command::Observe { configured, answer })
+            .is_ok();
+        let deadline = Instant::now() + MANAGER_TIMEOUT;
+        move || {
+            if !queued {
+                return Err(DiagnosticStatus::Busy);
+            }
+            result
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(Err(DiagnosticStatus::TimedOut))
+        }
     }
 
     pub fn attach(&self, events: Channel<Event>) -> Result<SessionInfo, String> {
@@ -98,8 +112,8 @@ impl DeviceManager {
         let _ = self.commands.try_send(Command::Detach(session));
     }
 
-    pub fn toggle_release(&self) {
-        let _ = self.commands.try_send(Command::ToggleRelease);
+    pub fn set_release(&self, released: bool) {
+        let _ = self.commands.try_send(Command::SetRelease(released));
     }
 
     pub fn is_released(&self) -> bool {
@@ -121,12 +135,6 @@ impl DeviceManager {
         result
             .recv_timeout(MANAGER_TIMEOUT)
             .map_err(|_| DiagnosticStatus::TimedOut)?
-    }
-}
-
-impl RssiSource for DeviceManager {
-    fn read(&mut self, _dongle: &Dongle, report: &Report) -> Readings {
-        self.observe(report.sides.map(|side| side.configured))
     }
 }
 
@@ -293,8 +301,7 @@ impl Manager {
                     self.waiting_editor = None;
                 }
             }
-            Command::ToggleRelease => {
-                let released = !self.released.load(Ordering::Relaxed);
+            Command::SetRelease(released) => {
                 self.released.store(released, Ordering::Relaxed);
                 if released {
                     self.drop_link("USB CDC was released to the browser.");
@@ -497,6 +504,36 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_studio_keeps_other_monitors_and_never_substitutes_a_pinned_device() {
+        let (commands, receiver) = mpsc::sync_channel(32);
+        let main = DeviceManager {
+            commands,
+            released: Arc::new(AtomicBool::new(false)),
+        };
+        let selected = || match receiver.try_recv().unwrap() {
+            Command::Select(target) => target.map(|t| t.serial),
+            _ => panic!("Expected a Studio target"),
+        };
+        let mut settings = crate::Preferences::default();
+        let mut ports = crate::Ports::default();
+        ports.serials.insert("USB-B".into(), Some("B".into()));
+        ports.serials.insert("USB-A".into(), Some("A".into()));
+        ports.route(&main, &settings);
+        assert_eq!(selected().as_deref(), Some("A"));
+        assert!(ports.secondary.contains_key("USB-B"));
+        settings.primary = "USB-B".into();
+        ports.route(&main, &settings);
+        assert_eq!(selected().as_deref(), Some("B"));
+        assert!(!ports.secondary.contains_key("USB-B"));
+        assert!(ports.secondary.contains_key("USB-A"));
+        ports.serials.remove("USB-B");
+        ports.route(&main, &settings);
+        assert_eq!(selected(), None);
+        assert!(ports.secondary.contains_key("USB-A"));
+    }
+
     use crate::cdc::{reply, Reply};
 
     #[test]
@@ -709,7 +746,7 @@ mod tests {
         assert!(received.try_recv().is_err());
         manager.handle(Command::Detach(Some(second_editor.session)));
         assert!(manager.link.is_some());
-        manager.handle(Command::ToggleRelease);
+        manager.handle(Command::SetRelease(true));
         assert!(manager.link.is_none());
         assert_eq!(manager.ensure_link(), Err(DiagnosticStatus::Released));
         peer.join().unwrap();

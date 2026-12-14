@@ -39,6 +39,7 @@ enum Command {
         to: u64,
         reply: mpsc::Sender<io::Result<Vec<BatteryPoint>>>,
     },
+    Import(mpsc::Sender<io::Result<()>>),
     Clear(mpsc::Sender<io::Result<()>>),
     Shutdown(mpsc::Sender<()>),
 }
@@ -108,6 +109,12 @@ impl BatteryHistory {
                 reply: tx,
             })
             .map_err(send_error)?;
+        rx.recv().map_err(receive_error)?
+    }
+
+    pub fn import_legacy(&self) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Command::Import(tx)).map_err(send_error)?;
         rx.recv().map_err(receive_error)?
     }
 
@@ -191,6 +198,9 @@ fn storage_loop(directory: PathBuf, rx: Receiver<Command>, buffered: Arc<AtomicU
                     points
                 });
                 let _ = reply.send(result);
+            }
+            Ok(Command::Import(reply)) => {
+                let _ = reply.send(merge_legacy(&directory));
             }
             Ok(Command::Clear(reply)) => {
                 let result = clear_files(&directory);
@@ -398,7 +408,7 @@ fn month_path(directory: &Path, at: u64) -> PathBuf {
 
 fn month_key(at: u64) -> u32 {
     let (year, month) = year_month(at);
-    year * 12 + month as u32
+    year * 12 + month
 }
 
 fn year_month(at: u64) -> (u32, u32) {
@@ -424,4 +434,192 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+// Keep the first detected ID independent of the tray choice and of log deletion.
+pub fn first_device(root: &Path, detected: Option<&str>) -> io::Result<Option<String>> {
+    let marker = root.join("first-dongle");
+    match fs::read_to_string(&marker) {
+        Ok(name) => {
+            return decode_id(&name)
+                .map(Some)
+                .ok_or_else(|| io::Error::other("invalid first dongle ID"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let Some(id) = detected else { return Ok(None) };
+    fs::create_dir_all(root)?;
+    let tmp = root.join("first-dongle.tmp");
+    fs::write(&tmp, encode_id(id))?;
+    fs::rename(tmp, marker)?;
+    Ok(Some(id.to_owned()))
+}
+
+// Serialized with reads, writes and clears by the destination's storage thread.
+// Replaying after an interrupted migration is safe. Existing device samples win ties.
+fn merge_legacy(directory: &Path) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    for entry in fs::read_dir(directory.parent().unwrap())? {
+        let entry = entry?;
+        let source = entry.path();
+        if !entry.file_type()?.is_file()
+            || source.extension().is_none_or(|s| s != "jsonl")
+            || source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(parse_month_key)
+                .is_none()
+        {
+            continue;
+        }
+        let dest = directory.join(entry.file_name());
+        if !dest.exists() {
+            fs::rename(source, dest)?;
+            continue;
+        }
+        let mut points = std::collections::BTreeMap::new();
+        for path in [&source, &dest] {
+            for line in BufReader::new(File::open(path)?).lines() {
+                let point: BatteryPoint = serde_json::from_str(&line?).map_err(io::Error::other)?;
+                points.insert(point.at, point);
+            }
+        }
+        let tmp = dest.with_extension("tmp");
+        {
+            let mut out = std::io::BufWriter::new(File::create(&tmp)?);
+            for point in points.values() {
+                serde_json::to_writer(&mut out, point).map_err(io::Error::other)?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+            out.get_ref().sync_all()?;
+        }
+        fs::rename(tmp, dest)?;
+        fs::remove_file(source)?;
+    }
+    prune(directory, now_ms())
+}
+
+pub fn encode_id(id: &str) -> String {
+    id.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn decode_id(name: &str) -> Option<String> {
+    if !name.is_ascii() || !name.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = (0..name.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&name[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let id = String::from_utf8(bytes).ok()?;
+    (id.starts_with("USB-") || id.starts_with("HID-")).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migration_preserves_first_id_and_merges_overlapping_months_once() {
+        let root = std::env::temp_dir().join(format!(
+            "nemu-migration-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        assert_eq!(first_device(&root, None).unwrap(), None);
+        let id = first_device(&root, Some("USB-Z")).unwrap().unwrap();
+        assert_eq!(id, "USB-Z");
+        assert_eq!(first_device(&root, Some("USB-A")).unwrap().unwrap(), id);
+        let dir = root.join(encode_id(&id));
+        let at = now_ms();
+        let point = |delta, left| BatteryPoint {
+            at: at - delta,
+            left: Some(left),
+            right: None,
+        };
+        let legacy = [point(3, 80.), point(2, 70.)];
+        let current = [point(2, 60.), point(1, 50.)];
+        let source = month_path(&root, at);
+        append_batch(&source, &legacy).unwrap();
+        append_batch(&month_path(&dir, at), &current).unwrap();
+        let history = BatteryHistory::start(dir).unwrap();
+        for _ in 0..2 {
+            history.import_legacy().unwrap();
+            assert!(!source.exists());
+            assert_eq!(
+                history.load(at - 3, at).unwrap(),
+                vec![legacy[0], current[0], current[1]]
+            );
+            // Simulate a stop between replacing the destination and removing the source.
+            append_batch(&source, &legacy).unwrap();
+        }
+        history.import_legacy().unwrap();
+        history.clear().unwrap();
+        assert_eq!(first_device(&root, None).unwrap().unwrap(), id);
+        history.import_legacy().unwrap();
+        assert!(history.load(at - 3, at).unwrap().is_empty());
+        history.shutdown();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_month_moves_to_first_device_only() {
+        let root =
+            std::env::temp_dir().join(format!("nemu-move-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&root).unwrap();
+        let at = now_ms();
+        let sample = BatteryPoint {
+            at,
+            left: Some(52.),
+            right: None,
+        };
+        append_batch(&month_path(&root, at), &[sample]).unwrap();
+        let first = BatteryHistory::start(root.join(encode_id("USB-Z"))).unwrap();
+        let other = BatteryHistory::start(root.join(encode_id("USB-A"))).unwrap();
+        first.import_legacy().unwrap();
+        assert_eq!(first.load(at, at).unwrap(), vec![sample]);
+        assert!(other.load(at, at).unwrap().is_empty());
+        assert!(!month_path(&root, at).exists());
+        first.shutdown();
+        other.shutdown();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn per_dongle_files_survive_restart_and_clear_independently() {
+        let root =
+            std::env::temp_dir().join(format!("nemu-history-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&root).unwrap();
+        let ids = ["USB-A/../B", "USB-A:B"];
+        let paths = ids.map(|id| {
+            let name = encode_id(id);
+            assert_eq!(decode_id(&name).as_deref(), Some(id));
+            assert!(!name.contains('/'));
+            root.join(name)
+        });
+        let at = now_ms();
+        let points = [21., 89.].map(|left| BatteryPoint {
+            at,
+            left: Some(left),
+            right: None,
+        });
+        for (path, point) in paths.iter().zip(points) {
+            let history = BatteryHistory::start(path.clone()).unwrap();
+            assert!(history.record(point, true));
+            history.shutdown();
+        }
+        let [a, b] = paths.map(|path| BatteryHistory::start(path).unwrap());
+        let legacy = BatteryHistory::start(root.clone()).unwrap();
+        legacy.clear().unwrap();
+        assert_eq!(a.load(at, at).unwrap(), vec![points[0]]);
+        a.clear().unwrap();
+        assert!(a.load(at, at).unwrap().is_empty());
+        assert_eq!(b.load(at, at).unwrap(), vec![points[1]]);
+        for history in [a, b, legacy] {
+            history.shutdown()
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

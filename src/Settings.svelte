@@ -1,19 +1,28 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { translate } from './strings';
-  import type { Preferences, UpdateCheck } from './types';
+  import { dongleName, translate } from './strings';
+  import type { Preferences, UpdateCheck, Profile } from './types';
   import licenseText from '../LICENSE?raw';
 
-  let { settings, startupUpdate, startupUpdateError, onSave, onClearHistory }: {
+  let { settings, startupUpdate, startupUpdateError, onSave, ids }: {
     settings: Preferences;
     startupUpdate?: UpdateCheck;
     startupUpdateError?: string;
     onSave: (settings: Preferences) => void;
-    onClearHistory: () => void;
+    ids: string[];
   } = $props();
 
-  let draft = $state<Preferences>(untrack(() => ({ ...settings })));
+  let draft = $state<Preferences>(untrack(() => $state.snapshot(settings)));
+  let selected = $state(untrack(() => ids[0] ?? ''));
+  let targets = $derived([...new Set([...ids, ...Object.keys(draft.profiles), draft.primary].filter(Boolean))]);
+  let target = $derived(selected || targets[0] || '');
+  $effect(() => {
+    if (!selected && target) selected = target;
+  });
+  let clearId = $state('');
+  let profile = $derived<Profile>(draft.profiles[target] ?? draft);
+
   let saving = $state(false);
   let saveError = $state('');
   let saveRevision = 0;
@@ -45,18 +54,27 @@
       .catch((error) => { appVersionError = String(error); });
   });
 
+  function changeProfile(key: keyof Profile, event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = input.type === 'number' ? input.valueAsNumber : input.type === 'checkbox' ? input.checked : input.value;
+    const { batteryMaxMv, batteryMinMv, swapSides, studioPort } = profile;
+    const next = { batteryMaxMv, batteryMinMv, swapSides, studioPort, [key]: value };
+    if (target) draft.profiles[target] = next;
+    else Object.assign(draft, next);
+    saveDraft();
+  }
+
   function saveDraft() {
     const revision = ++saveRevision;
-    const next = { ...draft };
+    const next = $state.snapshot(draft);
     if (!Number.isInteger(next.lowThreshold) || next.lowThreshold < 1 || next.lowThreshold > 100) {
       saveError = t('低残量の閾値は1〜100%で指定してください。', 'Set the low battery threshold between 1 and 100%.');
       saving = false;
       return;
     }
-    if (!Number.isInteger(next.batteryMinMv) || !Number.isInteger(next.batteryMaxMv)
-      || next.batteryMinMv < 1 || next.batteryMinMv > 10000
-      || next.batteryMaxMv < 1 || next.batteryMaxMv > 10000
-      || next.batteryMinMv >= next.batteryMaxMv) {
+    if ([next, ...Object.values(next.profiles)].some(p =>
+      !Number.isInteger(p.batteryMinMv) || !Number.isInteger(p.batteryMaxMv)
+      || p.batteryMinMv < 1 || p.batteryMaxMv > 10000 || p.batteryMinMv >= p.batteryMaxMv)) {
       saveError = t('最小電圧と最大電圧は、1〜10000 mVの範囲で最小値を小さくしてください。', 'Set minimum and maximum voltages from 1 to 10000 mV, with minimum below maximum.');
       saving = false;
       return;
@@ -67,13 +85,13 @@
       try {
         const saved = await invoke<Preferences>('save_preferences', { settings: next });
         if (revision === saveRevision) {
-          draft = { ...saved };
+          draft = $state.snapshot(saved);
           onSave(saved);
         }
       } catch (error) {
         if (revision === saveRevision) {
           saveError = t('設定を保存できませんでした。', 'Could not save the settings.') + ' ' + String(error);
-          draft = { ...settings };
+          draft = $state.snapshot(settings);
         }
       } finally {
         if (revision === saveRevision) saving = false;
@@ -116,8 +134,7 @@
     clearingHistory = true;
     clearHistoryError = '';
     try {
-      await invoke('clear_battery_history');
-      onClearHistory();
+      await invoke('clear_battery_history', { id: clearId });
       clearDialog.close();
     } catch (error) {
       clearHistoryError = String(error);
@@ -175,25 +192,44 @@
       <label for="threshold">{t('低残量の閾値', 'Low battery threshold')}</label>
       <span class="threshold"><input id="threshold" type="number" min="1" max="100" required bind:value={draft.lowThreshold} onchange={saveDraft} disabled={saving} /> %</span>
     </div>
-    <div class="setting">
-      <span class="setting-label"><label for="battery-max">{t('バッテリー最大電圧', 'Battery maximum voltage')}</label><span class="setting-description">{t('残量100%に対応する電圧', 'Voltage for 100% charge')}</span></span>
-      <span class="threshold"><input id="battery-max" type="number" min="1" max="10000" required bind:value={draft.batteryMaxMv} onchange={saveDraft} disabled={saving} /> mV</span>
-    </div>
-    <div class="setting">
-      <span class="setting-label"><label for="battery-min">{t('バッテリー最小電圧', 'Battery minimum voltage')}</label><span class="setting-description">{t('残量0%に対応する電圧', 'Voltage for 0% charge')}</span></span>
-      <span class="threshold"><input id="battery-min" type="number" min="1" max="10000" required bind:value={draft.batteryMinMv} onchange={saveDraft} disabled={saving} /> mV</span>
-    </div>
     <label class="setting">
-      <span>{t('左右を入れ替える', 'Swap left and right')}</span>
-      <input type="checkbox" bind:checked={draft.swapSides} onchange={saveDraft} disabled={saving} />
+      <span>{t('トレイ・Studioの対象', 'Tray and Studio dongle')}</span>
+      <select bind:value={draft.primary} onchange={saveDraft} disabled={saving}>
+        <option value="">{t('自動（ID順）', 'Automatic (by ID)')}</option>
+        {#each targets as id}<option value={id}>{dongleName(id)}</option>{/each}
+      </select>
     </label>
     <label class="setting">
       <span>{t('Studio診断からRSSIを取得', 'Read RSSI from Studio diagnostics')}</span>
       <input type="checkbox" bind:checked={draft.studioRssi} onchange={saveDraft} disabled={saving} />
     </label>
+  </fieldset>
+</section>
+
+<section class="panel settings">
+  <div class="section-heading">
+    <h2>{t('ドングル別設定', 'Dongle settings')}</h2>
+    <select aria-label={t('設定対象', 'Configure dongle')} value={target} onchange={e => selected = e.currentTarget.value} disabled={saving}>
+      {#if !targets.length}<option value="">{t('初期値', 'Defaults')}</option>{/if}
+      {#each targets as id}<option value={id}>{dongleName(id)}</option>{/each}
+    </select>
+  </div>
+  <fieldset>
+    <div class="setting">
+      <span class="setting-label"><label for="battery-max">{t('バッテリー最大電圧', 'Battery maximum voltage')}</label><span class="setting-description">{t('残量100%に対応する電圧', 'Voltage for 100% charge')}</span></span>
+      <span class="threshold"><input id="battery-max" type="number" min="1" max="10000" required value={profile.batteryMaxMv} onchange={e => changeProfile('batteryMaxMv', e)} disabled={saving} /> mV</span>
+    </div>
+    <div class="setting">
+      <span class="setting-label"><label for="battery-min">{t('バッテリー最小電圧', 'Battery minimum voltage')}</label><span class="setting-description">{t('残量0%に対応する電圧', 'Voltage for 0% charge')}</span></span>
+      <span class="threshold"><input id="battery-min" type="number" min="1" max="10000" required value={profile.batteryMinMv} onchange={e => changeProfile('batteryMinMv', e)} disabled={saving} /> mV</span>
+    </div>
+    <label class="setting">
+      <span>{t('左右を入れ替える', 'Swap left and right')}</span>
+      <input type="checkbox" checked={profile.swapSides} onchange={e => changeProfile('swapSides', e)} disabled={saving} />
+    </label>
     <div class="setting">
       <span class="setting-label"><label for="port">{t('Studioポート', 'Studio port')}</label><span class="setting-description">{t('通常は自動検出。同じドングルのStudioポートを指定できます', 'Auto-detected by default; specify this dongle’s Studio port if needed')}</span></span>
-      <input id="port" type="text" bind:value={draft.studioPort} placeholder={t('自動検出', 'Auto-detect')} onchange={saveDraft} disabled={!draft.studioRssi || saving} />
+      <input id="port" type="text" value={profile.studioPort} placeholder={t('自動検出', 'Auto-detect')} onchange={e => changeProfile('studioPort', e)} disabled={target.startsWith('HID-') || saving} />
     </div>
   </fieldset>
 </section>
@@ -201,14 +237,21 @@
 <section class="panel settings">
   <div class="section-heading">
     <h2>{t('バッテリー履歴', 'Battery history')}</h2>
-    <button class="danger" type="button" onclick={() => clearDialog.showModal()}>
-      {t('データをクリア', 'Clear data')}
-    </button>
   </div>
+  {#each ids as id (id)}
+    <div class="setting">
+      <span>{dongleName(id)}</span>
+      <button class="danger" type="button" disabled={id.startsWith('Mock-') || clearingHistory}
+        aria-label={t('履歴を削除', 'Clear history') + ' · ' + dongleName(id)}
+        onclick={() => { clearId = id; clearHistoryError = ''; clearDialog.showModal(); }}>
+        {t('履歴を削除', 'Clear history')}
+      </button>
+    </div>
+  {/each}
   <p class="muted history-note">{t('バッテリー履歴を最長1年間保存します。', 'Battery history is kept for up to one year.')}</p>
   <dialog bind:this={clearDialog}>
     <h2>{t('バッテリーデータを削除しますか？', 'Clear battery history?')}</h2>
-    <p>{t('保存されている左右のバッテリー履歴をすべて削除します。この操作は取り消せません。', 'All saved battery history for both keyboards will be deleted. This cannot be undone.')}</p>
+    <p><b>{dongleName(clearId)}</b> · {t('このドングルのバッテリー履歴だけを削除します。この操作は取り消せません。', 'Only this dongle’s battery history will be deleted. This cannot be undone.')}</p>
     {#if clearHistoryError}<p role="alert" class="clear-error">{t('履歴を削除できませんでした。', 'Could not clear the history.')}: {clearHistoryError}</p>{/if}
     <div class="dialog-actions">
       <button type="button" onclick={() => clearDialog.close()} disabled={clearingHistory}>{t('キャンセル', 'Cancel')}</button>

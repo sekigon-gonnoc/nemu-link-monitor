@@ -35,28 +35,10 @@ pub struct Sample {
     pub rssi: [Option<i16>; 2],
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Update {
-    pub revision: u64,
-    pub generation: u64,
-    pub status: Status,
-    pub point: Option<Sample>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Snapshot {
-    #[serde(flatten)]
-    pub update: Update,
-    pub history: Vec<Sample>,
-    pub capacity: usize,
-}
-
 pub struct Monitor {
     pub status: Status,
     history: VecDeque<Sample>,
     low_notified: [bool; 2],
-    revision: u64,
-    generation: u64,
 }
 
 impl Monitor {
@@ -71,16 +53,7 @@ impl Monitor {
             },
             history: VecDeque::with_capacity(HISTORY_CAPACITY),
             low_notified: [false; 2],
-            revision: 0,
-            generation: 0,
         }
-    }
-
-    pub fn reset(&mut self) {
-        let (revision, generation) = (self.revision, self.generation + 1);
-        *self = Self::new(self.status.mock);
-        self.revision = revision;
-        self.generation = generation;
     }
 
     pub fn report(&mut self, report: Report) {
@@ -171,28 +144,6 @@ impl Monitor {
         }
         alerts
     }
-
-    pub fn advance(&mut self, point: Option<Sample>) -> Update {
-        self.revision += 1;
-        self.update(point)
-    }
-
-    fn update(&self, point: Option<Sample>) -> Update {
-        Update {
-            revision: self.revision,
-            generation: self.generation,
-            status: self.status,
-            point,
-        }
-    }
-
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            update: self.update(None),
-            history: self.history.iter().copied().collect(),
-            capacity: HISTORY_CAPACITY,
-        }
-    }
 }
 
 pub fn now_ms() -> u64 {
@@ -244,14 +195,14 @@ mod tests {
         for at in 0..HISTORY_CAPACITY as u64 + 10 {
             monitor.rssi(DiagnosticStatus::Available, [Some(-55), None], at);
         }
-        assert_eq!(monitor.snapshot().history.len(), HISTORY_CAPACITY);
+        assert_eq!(monitor.history.len(), HISTORY_CAPACITY);
         let point = monitor.disconnected(UsbStatus::Disconnected).unwrap();
         assert_eq!(point.rssi, [None, None]);
         assert_eq!(monitor.status.sides[0].rssi, Some(-55));
         assert_eq!(monitor.status.sides[0].connected, None);
         assert!(monitor.disconnected(UsbStatus::Disconnected).is_none());
-        monitor.reset();
-        assert!(monitor.snapshot().history.is_empty());
+        monitor = Monitor::new(false);
+        assert!(monitor.history.is_empty());
         assert_eq!(monitor.status.sides[0].rssi, None);
     }
 }

@@ -1,5 +1,5 @@
 use hidapi::{BusType, HidApi, HidDevice};
-use std::ffi::CString;
+use std::collections::BTreeMap;
 
 pub const VID: u16 = 0x1d50;
 pub const PID: u16 = 0x615e;
@@ -83,7 +83,6 @@ pub enum UsbStatus {
 pub struct Dongle {
     device: HidDevice,
     pub serial: Option<String>,
-    pub path: CString,
 }
 
 pub enum ReadError {
@@ -109,38 +108,75 @@ impl Dongle {
     }
 }
 
-pub fn discover(api: &mut HidApi) -> Result<(Dongle, Report), UsbStatus> {
-    api.reset_devices()
+pub fn discover(
+    api: &mut HidApi,
+    active: &mut BTreeMap<String, Dongle>,
+    order: &mut Vec<String>,
+) -> UsbStatus {
+    if api
+        .reset_devices()
         .and_then(|()| api.add_devices(VID, PID))
-        .map_err(|_| UsbStatus::Unavailable)?;
+        .is_err()
+    {
+        return UsbStatus::Unavailable;
+    }
     let mut status = UsbStatus::Disconnected;
-    for info in api.device_list().filter(|info| {
-        info.vendor_id() == VID
-            && info.product_id() == PID
-            && info.usage_page() == 0xff00
-            && info.usage() == 1
-            && matches!(info.bus_type(), BusType::Usb | BusType::Unknown)
-    }) {
+    let candidates: Vec<_> = api
+        .device_list()
+        .filter(|info| {
+            info.vendor_id() == VID
+                && info.product_id() == PID
+                && info.usage_page() == 0xff00
+                && info.usage() == 1
+                && matches!(info.bus_type(), BusType::Usb | BusType::Unknown)
+        })
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for info in &candidates {
+        let serial = info.serial_number().filter(|s| {
+            !s.is_empty()
+                && candidates
+                    .iter()
+                    .filter(|other| {
+                        other
+                            .serial_number()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(s))
+                    })
+                    .count()
+                    == 1
+        });
+        let id = serial
+            .map(|s| format!("USB-{}", s.to_ascii_uppercase()))
+            .unwrap_or_else(|| {
+                // Stable FNV-1a fingerprint for paths too long to use as filenames.
+                let hash = info
+                    .path()
+                    .to_bytes()
+                    .iter()
+                    .fold(0xcbf29ce484222325u64, |h, b| {
+                        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+                    });
+                format!("HID-{hash:016x}")
+            });
+        order.push(id.clone());
+        seen.insert(id.clone());
+        if active.contains_key(&id) {
+            continue;
+        }
         let Ok(device) = info.open_device(api) else {
             status = UsbStatus::Unavailable;
             continue;
         };
-        let dongle = Dongle {
-            device,
-            serial: info
-                .serial_number()
-                .filter(|serial| !serial.is_empty())
-                .map(String::from),
-            path: info.path().to_owned(),
-        };
-        match dongle.read() {
-            Ok(report) => return Ok((dongle, report)),
-            Err(ReadError::Protocol(ReportError::OtherRole)) => {}
-            Err(ReadError::Protocol(ReportError::Version)) => status = UsbStatus::Unsupported,
-            Err(_) => status = UsbStatus::Unavailable,
-        }
+        active.insert(
+            id,
+            Dongle {
+                device,
+                serial: serial.map(String::from),
+            },
+        );
     }
-    Err(status)
+    active.retain(|id, _| seen.contains(id));
+    status
 }
 
 #[cfg(test)]

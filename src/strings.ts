@@ -24,3 +24,5 @@ export const diagnosticLabels: Record<Diagnostic, Pair> = {
   deferred: ['Studioの要求を処理中', 'Waiting for a Studio request'],
   available: ['Studio診断に接続済み', 'Studio diagnostics available'],
 };
+
+export const dongleName = (id: string) => `nemu-link Dongle (${id})`;

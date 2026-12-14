@@ -4,18 +4,18 @@
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Settings from './Settings.svelte';
   import BatteryChart from './BatteryChart.svelte';
-  import { translate, usbLabels } from './strings';
+  import { dongleName, translate, usbLabels } from './strings';
   import type {
-    BatteryPoint, Page, Preferences, Snapshot, Status, Update, UpdateCheck,
+    BatteryPoint, Page, Preferences, Snapshot, Status, ChartGroup, Profile, UpdateCheck,
   } from './types';
 
   let page = $state<Page>(location.hash === '#settings' ? 'settings' : 'details');
   let settings = $state<Preferences>();
-  let status = $state<Status>();
-  let batteryHistory = $state<BatteryPoint[]>([]);
+  let snapshot = $state<Snapshot>();
+  let batteryHistory = $state.raw<Record<string, BatteryPoint[]>>({});
   let batteryHistoryRevision = 0;
   let batteryRange = $state(24 * 60 * 60 * 1000);
-  let showBatteryMv = $state(false);
+  let hovered = $state('');
   let systemDark = $state(false);
   let error = $state('');
   let startupUpdate = $state<UpdateCheck>();
@@ -25,6 +25,8 @@
   let startupUpdateDialog: HTMLDialogElement;
   let revision = -1;
   let historyRequest = 0;
+  let historyErrors = $state<Record<string,string>>({});
+  const cleared = new Map<string,number>();
   const batteryRanges = [
     { duration: 60 * 60 * 1000, label: ['1時間', '1 hour'] },
     { duration: 6 * 60 * 60 * 1000, label: ['6時間', '6 hours'] },
@@ -59,21 +61,37 @@
   let t = $derived(translate(language));
   let dark = $derived(settings?.theme === 'dark' || (settings?.theme !== 'light' && systemDark));
   let missing = $derived(t('未取得', 'Unavailable'));
-  let chartHistory = $derived(status?.mock ? mockBatteryHistory(batteryRange, status.sides) : batteryHistory);
-  function voltage(percent: number): number {
-    const min = settings?.batteryMinMv ?? 3300;
-    const max = settings?.batteryMaxMv ?? 4200;
-    return Math.round(min + (max - min) * percent / 100);
+  let devices = $derived(snapshot?.devices ?? {});
+  // Re-read the destination even if migration only changed an existing file.
+  let historyIds = $derived(JSON.stringify(snapshot?.histories ?? []));
+  let firstId = $derived(snapshot?.first);
+  let ids = $derived.by(() => {
+    const first = firstId;
+    const rest = [...new Set([...Object.keys(devices), ...(snapshot?.histories ?? [])])].sort();
+    return first ? [first, ...rest.filter(id => id !== first)] : rest;
+  });
+  let primary = $derived(settings?.primary || Object.keys(devices)[0]);
+  let groups = $derived.by((): ChartGroup[] => {
+    if (!settings) return [];
+    return ids.map((id, i) => {
+      const status = devices[id];
+      const profile = settings!.profiles[id] ?? settings!;
+      const points = status?.mock ? mockBatteryHistory(batteryRange, status.sides) : batteryHistory[id] ?? [];
+      const single = status?.sides[1].configured === false;
+      const keys: ('left' | 'right')[] = single ? ['left'] : profile.swapSides ? ['right', 'left'] : ['left', 'right'];
+      const lines = keys.map((key, index) => ({
+        key,
+        label: dongleName(id) + ' · ' + (single ? t('キーボード', 'Keyboard') : index ? t('右', 'Right') : t('左', 'Left')),
+        color: i === 0 ? (dark ? ['#69e0ba','#72b9ff'] : ['#087f6a','#236dc1'])[index]
+          : `hsl(${(22 + (i-1)*137 + index*277) % 360} 72% ${dark ? 70 : 40}%)`,
+      }));
+      return { id, points, profile, lines };
+    });
+  });
+  let chartGroups = $derived(groups.filter(group => group.points.length));
+  function voltage(percent: number, profile: Profile): number {
+    return Math.round(profile.batteryMinMv + (profile.batteryMaxMv - profile.batteryMinMv) * percent / 100);
   }
-  let hasBatteryHistory = $derived(chartHistory.length > 0);
-  let displaySides = $derived(
-    settings?.swapSides ? [...(status?.sides ?? [])].reverse() : status?.sides ?? [],
-  );
-  let configuredSideCount = $derived(status?.sides.filter((side) => side.configured === true).length ?? 0);
-  let visibleSides = $derived(
-    configuredSideCount > 0 ? displaySides.filter((side) => side.configured !== false) : displaySides,
-  );
-  let singleKeyboard = $derived(configuredSideCount === 1);
 
   $effect(() => {
     document.documentElement.lang = language;
@@ -86,10 +104,10 @@
     }
   });
 
-  function apply(update: Update) {
+  function apply(update: Snapshot) {
     if (update.revision <= revision) return;
     revision = update.revision;
-    status = update.status;
+    snapshot = update;
   }
 
   onMount(() => {
@@ -100,7 +118,7 @@
 
     let disposed = false;
     let ready = false;
-    const pending: Update[] = [];
+    const pending: Snapshot[] = [];
     const subscriptions: UnlistenFn[] = [];
     function register(unlisten: UnlistenFn) {
       if (disposed) unlisten();
@@ -111,19 +129,19 @@
       try {
         await Promise.all([
           listen<Page>('monitor-page', (event) => { page = event.payload; }).then(register),
-          listen<Update>('monitor-update', ({ payload }) => {
+          listen<Snapshot>('monitor-update', ({ payload }) => {
             if (ready) apply(payload);
             else pending.push(payload);
           }).then(register),
-          listen<BatteryPoint[]>('battery-history-update', ({ payload }) => {
+          listen<[string, BatteryPoint[]]>('battery-history-update', ({ payload: [id, points] }) => {
             batteryHistoryRevision++;
-            if (payload.length === 0) {
-              batteryHistory = [];
-              historyRequest++;
-            } else {
-              const byTime = new Map(batteryHistory.map((point) => [point.at, point]));
-              payload.forEach((point) => byTime.set(point.at, point));
-              batteryHistory = [...byTime.values()].sort((a, b) => a.at - b.at);
+            if (!points.length) {
+              batteryHistory = { ...batteryHistory, [id]: [] };
+              cleared.set(id, batteryHistoryRevision);
+            } else if (page === 'details') {
+              const byTime = new Map((batteryHistory[id] ?? []).filter(p => p.at >= Date.now() - batteryRange).map(p => [p.at, p]));
+              points.forEach(point => byTime.set(point.at, point));
+              batteryHistory = { ...batteryHistory, [id]: [...byTime.values()].sort((a,b) => a.at-b.at) };
             }
           }).then(register),
         ]);
@@ -155,23 +173,29 @@
   });
 
   $effect(() => {
+    const request = ++historyRequest;
+    historyErrors = {};
     if (page !== 'details') {
-      batteryHistory = [];
+      batteryHistory = {};
       return;
     }
-    const range = batteryRange;
     const revisionAtRequest = batteryHistoryRevision;
-    const from = Date.now() - range;
-    const request = ++historyRequest;
-    void invoke<BatteryPoint[]>('battery_history', { from, to: Date.now() }).then((points) => {
-      if (request === historyRequest) {
-        const byTime = new Map(points.map((point) => [point.at, point]));
+    const to = Date.now();
+    const from = to - batteryRange;
+    const histories = new Set<string>(JSON.parse(historyIds));
+    if (firstId) histories.add(firstId);
+    for (const id of histories) {
+      void invoke<BatteryPoint[]>('battery_history', { id, from, to }).then(points => {
+        if (request !== historyRequest || (cleared.get(id) ?? 0) > revisionAtRequest) return;
+        const byTime = new Map(points.map(point => [point.at, point]));
         if (revisionAtRequest !== batteryHistoryRevision) {
-          batteryHistory.forEach((point) => byTime.set(point.at, point));
+          batteryHistory[id]?.filter(p => p.at >= from).forEach(point => byTime.set(point.at, point));
         }
-        batteryHistory = [...byTime.values()].sort((a, b) => a.at - b.at);
-      }
-    }).catch((failure) => { error = String(failure); });
+        batteryHistory = { ...batteryHistory, [id]: [...byTime.values()].sort((a,b) => a.at-b.at) };
+      }).catch(failure => {
+        if (request === historyRequest) historyErrors[id] = String(failure);
+      });
+    }
   });
 
   function rssiLevel(value: number | null): number {
@@ -208,7 +232,8 @@
   <header class="top">
     <div>
       <h1>nemu-link <span>Monitor</span></h1>
-      {#if status}
+      {#if snapshot && !Object.keys(devices).length}
+        {@const status = snapshot.fallback}
         <p class="device-status" aria-live="polite">
           <span class:connected={status.usb === 'connected'} class="lamp"></span>
           {t(...usbLabels[status.usb])}
@@ -231,18 +256,33 @@
       {startupUpdate}
       {startupUpdateError}
       onSave={(saved) => settings = saved}
-      onClearHistory={() => batteryHistory = []}
+      {ids}
     />
-  {:else if status}
+  {:else if snapshot}
+    {#if primary && !devices[primary]}
+      <p class="device-status">{dongleName(primary)} · {t('トレイ・Studioの対象が未接続です', 'Tray and Studio dongle is offline')}</p>
+    {/if}
+    {#each groups.filter(group => devices[group.id]) as group (group.id)}
+    {@const status = devices[group.id]}
+    {@const singleKeyboard = group.lines.length === 1}
+    {@const visibleSides = group.lines.map(line => status.sides[line.key === 'left' ? 0 : 1])}
+    <p class="device-status">
+      <span class:connected={status.usb === 'connected'} class="lamp"></span>
+      <b>{dongleName(group.id)}</b> · {t(...usbLabels[status.usb])}
+      {#if status.mock}<span class="mode">{t('モック', 'Mock')}</span>{/if}
+      {#if group.id === primary}<span class="mode">{t('トレイ・Studio', 'Tray · Studio')}</span>{/if}
+    </p>
     {#if status.usb === 'connected' && !status.batterySupported}
       <p class="muted">{t('このファームウェアでは残量と接続状態を取得できません。', 'Battery and keyboard connection status are unavailable on this firmware.')}</p>
     {/if}
     <div class="keyboards">
       {#each visibleSides as side, index (index)}
+        {@const key = group.lines[index].label}
+        {@const showBatteryMv = hovered === key}
         {@const low = side.battery !== null && side.battery <= (settings?.lowThreshold ?? 20)}
         {@const signalStrength = rssiLevel(side.rssi)}
         {@const sideName = singleKeyboard ? t('キーボード', 'Keyboard') : index === 0 ? t('左キーボード', 'Left keyboard') : t('右キーボード', 'Right keyboard')}
-        <section class="panel keyboard" class:right={!singleKeyboard && index === 1}>
+        <section class="panel keyboard" style:--side={group.lines[index].color} class:right={!singleKeyboard && index === 1}>
           <div class="section-heading">
             <h2><span class="side-marker"></span>{sideName}</h2>
             <span class="side-state">
@@ -256,8 +296,8 @@
               {#if side.battery === null}
                 <span class="no-reading">{missing}</span>
               {:else}
-                <strong onmouseenter={() => showBatteryMv = true} onmouseleave={() => showBatteryMv = false}>
-                  {showBatteryMv ? voltage(side.battery) : side.battery}<span>{showBatteryMv ? ' mV' : '%'}</span>
+                <strong onmouseenter={() => hovered = key} onmouseleave={() => hovered = ''}>
+                  {showBatteryMv ? voltage(side.battery, group.profile) : side.battery}<span>{showBatteryMv ? ' mV' : '%'}</span>
                 </strong>
                 {#if side.connected !== true}<small>{t('前回値', 'Cached')}</small>{/if}
               {/if}
@@ -277,6 +317,7 @@
         </section>
       {/each}
     </div>
+    {/each}
     <section class="panel graph">
       <div class="section-heading">
         <h2>{t('バッテリー残量の推移', 'Battery history')}</h2>
@@ -291,18 +332,20 @@
           </label>
         </div>
       </div>
-      {#if hasBatteryHistory}
-        <BatteryChart history={chartHistory} {language} {dark} {singleKeyboard} swapSides={!singleKeyboard && (settings?.swapSides ?? false)} rangeMs={batteryRange} minMv={settings?.batteryMinMv ?? 3300} maxMv={settings?.batteryMaxMv ?? 4200} />
+      {#each Object.entries(historyErrors) as [id, failure]}
+        <p role="alert">{dongleName(id)} · {t('履歴を読み込めませんでした。', 'Could not load history.')} {failure}</p>
+      {/each}
+      {#if chartGroups.length}
+        <BatteryChart groups={chartGroups} {language} {dark} rangeMs={batteryRange} />
       {:else}
         <div class="empty">{t('バッテリーデータがありません', 'No battery history yet')}</div>
       {/if}
       <div class="legend">
-        {#if singleKeyboard}
-          <span><i></i>{t('キーボード', 'Keyboard')}</span>
-        {:else}
-          <span><i></i>{t('左', 'Left')}</span>
-          <span class="right"><i></i>{t('右', 'Right')}</span>
-        {/if}
+        {#each chartGroups as group (group.id)}
+          {#each group.lines as line}
+            <span style:--side={line.color}><i></i>{line.label}</span>
+          {/each}
+        {/each}
       </div>
     </section>
   {:else}

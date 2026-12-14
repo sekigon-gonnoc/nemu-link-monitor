@@ -4,7 +4,11 @@ export type Page = 'details' | 'settings';
 export type Usb = 'disconnected' | 'unavailable' | 'unsupported' | 'connected';
 export type Diagnostic = 'waiting' | 'disabled' | 'noPort' | 'busy' | 'locked' | 'unsupported' | 'available' | 'released' | 'timedOut' | 'deferred';
 
+export type Profile = Pick<Preferences, 'batteryMinMv' | 'batteryMaxMv' | 'swapSides' | 'studioPort'>;
+
 export interface Preferences {
+  primary: string;
+  profiles: Record<string, Profile>;
   autostart: boolean;
   notifications: boolean;
   swapSides: boolean;
@@ -44,16 +48,19 @@ export interface BatteryPoint {
   right: number | null;
 }
 
-export interface Update {
+export interface Snapshot {
   revision: number;
-  generation: number;
-  status: Status;
-  point: Sample | null;
+  devices: Record<string, Status>;
+  fallback: Status;
+  histories: string[];
+  first: string | null;
 }
 
-export interface Snapshot extends Update {
-  history: Sample[];
-  capacity: number;
+export interface ChartGroup {
+  id: string;
+  points: BatteryPoint[];
+  profile: Profile;
+  lines: { key: 'left' | 'right'; label: string; color: string }[];
 }
 
 export type UpdateCheck =

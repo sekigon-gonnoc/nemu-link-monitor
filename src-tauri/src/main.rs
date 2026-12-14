@@ -12,34 +12,101 @@ mod rssi;
 mod studio;
 mod worker;
 
+use battery_history::BatteryHistory;
 use manager::DeviceManager;
-use model::{Monitor, Snapshot};
+use model::{Monitor, Status};
 use preferences::Preferences;
+use std::collections::BTreeMap;
 use std::sync::{mpsc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_updater::UpdaterExt as _;
 
 const WINDOW: &str = "monitor";
 
+#[derive(Clone, serde::Serialize)]
+struct Snapshot {
+    revision: u64,
+    devices: BTreeMap<String, Status>,
+    fallback: Status,
+    histories: Vec<String>,
+    first: Option<String>,
+}
+
 struct Shared {
-    monitor: Mutex<Monitor>,
+    snapshot: Mutex<Snapshot>,
     preferences: Mutex<Preferences>,
-    battery_history: battery_history::BatteryHistory,
+    histories: Mutex<BTreeMap<String, BatteryHistory>>,
+    ports: Mutex<Ports>,
+    history_dir: std::path::PathBuf,
     stop: mpsc::Sender<()>,
+}
+
+#[derive(Default)]
+struct Ports {
+    serials: BTreeMap<String, Option<String>>,
+    secondary: BTreeMap<String, DeviceManager>,
+    released: bool,
+}
+
+impl Ports {
+    fn route(&mut self, main: &DeviceManager, settings: &Preferences) {
+        let primary = settings.primary_id(self.serials.keys().next());
+        self.secondary.retain(|id, manager| {
+            let keep = self.serials.contains_key(id) && *id != primary;
+            if !keep {
+                manager.stop();
+            }
+            keep
+        });
+        let target = |id: &str| {
+            self.serials.get(id).cloned().flatten().map(|serial| {
+                let port = settings.for_device(id).studio_port;
+                cdc::Target {
+                    serial,
+                    port: (!port.is_empty()).then_some(port),
+                }
+            })
+        };
+        main.select(target(&primary));
+        for id in self.serials.keys().filter(|id| **id != primary) {
+            if !self.secondary.contains_key(id) {
+                let Ok(manager) = DeviceManager::start() else {
+                    continue;
+                };
+                if self.released {
+                    manager.set_release(true);
+                }
+                self.secondary.insert(id.clone(), manager);
+            }
+            self.secondary[id].select(target(id));
+        }
+    }
+}
+
+impl Shared {
+    fn history(&self, id: &str) -> Result<BatteryHistory, String> {
+        self.histories
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "Unknown dongle".into())
+    }
 }
 
 #[tauri::command]
 fn snapshot(state: State<'_, Shared>) -> Snapshot {
-    state.monitor.lock().unwrap().snapshot()
+    state.snapshot.lock().unwrap().clone()
 }
 
 #[tauri::command]
 async fn battery_history(
     state: State<'_, Shared>,
+    id: String,
     from: u64,
     to: u64,
 ) -> Result<Vec<battery_history::BatteryPoint>, String> {
-    let history = state.battery_history.clone();
+    let history = state.history(&id)?;
     tauri::async_runtime::spawn_blocking(move || history.load(from, to))
         .await
         .map_err(|error| error.to_string())?
@@ -47,8 +114,12 @@ async fn battery_history(
 }
 
 #[tauri::command]
-async fn clear_battery_history(app: AppHandle, state: State<'_, Shared>) -> Result<(), String> {
-    let history = state.battery_history.clone();
+async fn clear_battery_history(
+    id: String,
+    app: AppHandle,
+    state: State<'_, Shared>,
+) -> Result<(), String> {
+    let history = state.history(&id)?;
     tauri::async_runtime::spawn_blocking(move || history.clear())
         .await
         .map_err(|error| error.to_string())?
@@ -56,7 +127,7 @@ async fn clear_battery_history(app: AppHandle, state: State<'_, Shared>) -> Resu
     let _ = app.emit_to(
         WINDOW,
         "battery-history-update",
-        Vec::<battery_history::BatteryPoint>::new(),
+        (id, Vec::<battery_history::BatteryPoint>::new()),
     );
     Ok(())
 }
@@ -80,10 +151,15 @@ fn save_preferences(
     {
         let mut current = state.preferences.lock().unwrap();
         settings.save(&app, &current)?;
+        state
+            .ports
+            .lock()
+            .unwrap()
+            .route(&app.state::<DeviceManager>(), &settings);
         *current = settings.clone();
     }
-    let status = state.monitor.lock().unwrap().status;
-    desktop::refresh(&app, status, &settings);
+    let snapshot = state.snapshot.lock().unwrap().clone();
+    desktop::refresh(&app, &snapshot, &settings);
     if let Some(window) = app.get_webview_window(WINDOW) {
         let _ = window.set_theme(settings.theme.native());
     }
@@ -152,7 +228,9 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let mock_single = args.iter().any(|arg| arg == "--mock-single");
-    let mock = mock_single
+    let multi = args.iter().any(|a| a == "--mock-multi");
+    let mock = multi
+        || mock_single
         || args.iter().any(|arg| arg == "--mock")
         || std::env::var_os("NEMU_LINK_MOCK").is_some();
     let show = args.iter().any(|arg| arg == "--show");
@@ -193,20 +271,43 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let preferences = Preferences::load(&handle);
             let history_dir = handle.path().app_data_dir()?.join("battery-history");
-            let battery_history = battery_history::BatteryHistory::start(history_dir)?;
+            let mut histories = BTreeMap::new();
+            if !mock {
+                for entry in std::fs::read_dir(&history_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if entry.file_type()?.is_dir() {
+                        if let Some(id) =
+                            battery_history::decode_id(&entry.file_name().to_string_lossy())
+                        {
+                            histories.insert(id, BatteryHistory::start(entry.path())?);
+                        }
+                    }
+                }
+            }
             app.manage(DeviceManager::start()?);
             let monitor = Monitor::new(mock);
             app.manage(desktop::Tray::new(&handle, monitor.status, &preferences)?);
             let (stop, receiver) = mpsc::channel();
             app.manage(Shared {
-                monitor: Mutex::new(monitor),
+                snapshot: Mutex::new(Snapshot {
+                    revision: 0,
+                    first: None,
+                    devices: BTreeMap::new(),
+                    fallback: monitor.status,
+                    histories: histories.keys().cloned().collect(),
+                }),
                 preferences: Mutex::new(preferences),
-                battery_history,
+                histories: Mutex::new(histories),
+                history_dir,
+                ports: Mutex::default(),
                 stop,
             });
             std::thread::Builder::new()
                 .name("nemu-monitor".into())
-                .spawn(move || worker::run(handle, receiver, mock, mock_single))?;
+                .spawn(move || worker::run(handle, receiver, mock, mock_single, multi))?;
             if show {
                 desktop::open(app.handle(), "details");
             }
@@ -225,8 +326,14 @@ fn main() {
             api.prevent_exit();
         }
         RunEvent::Exit => {
-            app.state::<Shared>().battery_history.shutdown();
-            let _ = app.state::<Shared>().stop.send(());
+            let shared = app.state::<Shared>();
+            let _ = shared.stop.send(());
+            for manager in shared.ports.lock().unwrap().secondary.values() {
+                manager.stop();
+            }
+            for history in shared.histories.lock().unwrap().values() {
+                history.shutdown()
+            }
             app.state::<DeviceManager>().stop();
         }
         _ => {}
