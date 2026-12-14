@@ -8,9 +8,8 @@ use prost::Message;
 use serde::Serialize;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
-        Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -54,18 +53,16 @@ enum Command {
 #[derive(Clone)]
 pub struct DeviceManager {
     commands: SyncSender<Command>,
-    released: Arc<AtomicBool>,
 }
 
 impl DeviceManager {
     pub fn start() -> std::io::Result<Self> {
         let (commands, receiver) = mpsc::sync_channel(32);
-        let released = Arc::new(AtomicBool::new(false));
-        let manager = Manager::new(released.clone());
+        let manager = Manager::new();
         std::thread::Builder::new()
             .name("nemu-cdc".into())
             .spawn(move || manager.run(receiver))?;
-        Ok(Self { commands, released })
+        Ok(Self { commands })
     }
 
     pub fn select(&self, target: Option<Target>) -> bool {
@@ -114,10 +111,6 @@ impl DeviceManager {
 
     pub fn set_release(&self, released: bool) {
         let _ = self.commands.try_send(Command::SetRelease(released));
-    }
-
-    pub fn is_released(&self) -> bool {
-        self.released.load(Ordering::Relaxed)
     }
 
     pub fn stop(&self) {
@@ -193,16 +186,15 @@ struct Manager {
     link: Option<Link>,
     next_wire_id: u32,
     diagnostics_session: u32,
-    next_editor_session: u64,
     editor: Option<Editor>,
     pending: Option<PendingRequest>,
     waiting_editor: Option<(u64, Request)>,
     waiting_observation: Option<ObservationRequest>,
-    released: Arc<AtomicBool>,
+    released: bool,
 }
 
 impl Manager {
-    fn new(released: Arc<AtomicBool>) -> Self {
+    fn new() -> Self {
         let salt = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -212,12 +204,11 @@ impl Manager {
             link: None,
             next_wire_id: salt,
             diagnostics_session: (salt ^ std::process::id()).max(1),
-            next_editor_session: 0,
             editor: None,
             pending: None,
             waiting_editor: None,
             waiting_observation: None,
-            released,
+            released: false,
         }
     }
 
@@ -302,18 +293,21 @@ impl Manager {
                 }
             }
             Command::SetRelease(released) => {
-                self.released.store(released, Ordering::Relaxed);
+                self.released = released;
                 if released {
                     self.drop_link("USB CDC was released to the browser.");
                 }
             }
-            Command::Exit => return false,
+            Command::Exit => {
+                self.drop_link("Dongle disconnected.");
+                return false;
+            }
         }
         true
     }
 
     fn ensure_link(&mut self) -> Result<(), DiagnosticStatus> {
-        if self.released.load(Ordering::Relaxed) {
+        if self.released {
             return Err(DiagnosticStatus::Released);
         }
         if self.link.is_some() {
@@ -368,8 +362,9 @@ impl Manager {
         if self.editor.is_some() {
             return Err(DiagnosticStatus::Busy);
         }
-        self.next_editor_session = self.next_editor_session.wrapping_add(1).max(1);
-        let session = self.next_editor_session;
+        // Stale requests from before a USB reconnect must never match a new editor.
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         self.editor = Some(Editor { session, events });
         Ok(SessionInfo {
             session,
@@ -506,32 +501,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switching_studio_keeps_other_monitors_and_never_substitutes_a_pinned_device() {
-        let (commands, receiver) = mpsc::sync_channel(32);
-        let main = DeviceManager {
-            commands,
-            released: Arc::new(AtomicBool::new(false)),
-        };
-        let selected = || match receiver.try_recv().unwrap() {
-            Command::Select(target) => target.map(|t| t.serial),
-            _ => panic!("Expected a Studio target"),
-        };
+    fn studio_windows_stay_bound_when_tray_changes_or_dongle_disconnects() {
         let mut settings = crate::Preferences::default();
         let mut ports = crate::Ports::default();
-        ports.serials.insert("USB-B".into(), Some("B".into()));
-        ports.serials.insert("USB-A".into(), Some("A".into()));
-        ports.route(&main, &settings);
-        assert_eq!(selected().as_deref(), Some("A"));
-        assert!(ports.secondary.contains_key("USB-B"));
+        let mut receivers = Vec::new();
+        for id in ["USB-A", "USB-B"] {
+            ports.windows.insert(format!("studio-{id}"), id.into());
+            ports.serials.insert(id.into(), Some(id.into()));
+            let (commands, receiver) = mpsc::sync_channel(32);
+            ports.managers.insert(id.into(), DeviceManager { commands });
+            receivers.push(receiver);
+        }
+        ports.windows.insert("studio-startup".into(), String::new());
+        ports.route(&settings);
+        assert_eq!(ports.windows["studio-startup"], "USB-A");
         settings.primary = "USB-B".into();
-        ports.route(&main, &settings);
-        assert_eq!(selected().as_deref(), Some("B"));
-        assert!(!ports.secondary.contains_key("USB-B"));
-        assert!(ports.secondary.contains_key("USB-A"));
+        ports.route(&settings);
+        assert_eq!(ports.windows["studio-startup"], "USB-A");
+        for (i, id) in ["USB-A", "USB-B"].iter().enumerate() {
+            let manager = ports.studio_manager(&format!("studio-{id}")).unwrap();
+            manager.detach(Some(i as u64));
+            for _ in 0..2 {
+                assert!(
+                    matches!(receivers[i].try_recv(),Ok(Command::Select(Some(target))) if target.serial==*id)
+                );
+            }
+            assert!(
+                matches!(receivers[i].try_recv(),Ok(Command::Detach(Some(session))) if session==i as u64)
+            );
+        }
         ports.serials.remove("USB-B");
-        ports.route(&main, &settings);
-        assert_eq!(selected(), None);
-        assert!(ports.secondary.contains_key("USB-A"));
+        ports.route(&settings);
+        assert!(ports.studio_manager("studio-USB-B").is_none());
+        assert!(ports.studio_manager("studio-USB-A").is_some());
+        assert!(ports.studio_manager("studio-unknown").is_none());
     }
 
     use crate::cdc::{reply, Reply};
@@ -602,12 +605,8 @@ mod tests {
         });
 
         let (commands, receiver) = mpsc::sync_channel(32);
-        let released = Arc::new(AtomicBool::new(false));
-        let device = DeviceManager {
-            commands,
-            released: released.clone(),
-        };
-        let mut manager = Manager::new(released);
+        let device = DeviceManager { commands };
+        let mut manager = Manager::new();
         manager.link = Some(Link::with_port(Box::new(host)));
         let manager_thread = std::thread::spawn(move || manager.run(receiver));
         let (replies, received) = mpsc::channel();
@@ -701,7 +700,7 @@ mod tests {
             let _ = device.read_exact(&mut [0]);
         });
 
-        let mut manager = Manager::new(Arc::new(AtomicBool::new(false)));
+        let mut manager = Manager::new();
         manager.link = Some(Link::with_port(Box::new(host)));
         let first_editor = manager.attach(Channel::new(|_| Ok(()))).unwrap();
         let request = || Request {

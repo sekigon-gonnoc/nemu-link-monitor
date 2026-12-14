@@ -8,10 +8,10 @@ use std::{
 use tauri::{
     ipc::Channel,
     webview::{NewWindowResponse, PageLoadEvent},
-    AppHandle, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
-const WINDOW: &str = "studio";
+const PREFIX: &str = "studio-dongle-";
 const ORIGIN: &str = "https://nemu-link-studio.pages.dev";
 const VERSION: u16 = 1;
 const DISALLOWED: &str = "Studio Bridge is only available in the official Studio window.";
@@ -82,8 +82,22 @@ fn log_startup(app: &AppHandle, event: &str) {
 }
 
 #[tauri::command]
-pub fn open_studio(app: AppHandle) {
-    open(&app);
+pub fn open_studio(app: AppHandle, id: Option<String>) -> Result<(), String> {
+    if let Some(id) = &id {
+        let shared = app.state::<crate::Shared>();
+        let mock = shared
+            .snapshot
+            .lock()
+            .unwrap()
+            .devices
+            .get(id)
+            .is_some_and(|status| status.mock);
+        if !mock && !shared.ports.lock().unwrap().managers.contains_key(id) {
+            return Err("Dongle unavailable".into());
+        }
+    }
+    open_target(&app, id);
+    Ok(())
 }
 
 fn official(url: &Url) -> bool {
@@ -92,11 +106,28 @@ fn official(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn check(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == WINDOW && window.url().is_ok_and(|url| official(&url)) {
-        Ok(())
-    } else {
-        Err(DISALLOWED.into())
+fn check(window: &WebviewWindow) -> Result<DeviceManager, String> {
+    if !window.label().starts_with(PREFIX) || !window.url().is_ok_and(|url| official(&url)) {
+        return Err(DISALLOWED.into());
+    }
+    // Resolve the native window binding. Studio cannot choose another device via IPC.
+    window
+        .state::<crate::Shared>()
+        .ports
+        .lock()
+        .unwrap()
+        .studio_manager(window.label())
+        .ok_or_else(|| "No matching nemu-link Studio port is connected.".into())
+}
+
+fn detach(app: &AppHandle, label: &str, destroyed: bool) {
+    let shared = app.state::<crate::Shared>();
+    let mut ports = shared.ports.lock().unwrap();
+    if let Some(manager) = ports.studio_manager(label) {
+        manager.detach(None);
+    }
+    if destroyed {
+        ports.windows.remove(label);
     }
 }
 
@@ -104,11 +135,10 @@ fn check(window: &WebviewWindow) -> Result<(), String> {
 pub async fn studio_connect(
     app: AppHandle,
     window: WebviewWindow,
-    manager: State<'_, DeviceManager>,
     version: u16,
     events: Channel<Event>,
 ) -> Result<SessionInfo, String> {
-    check(&window)?;
+    let manager = check(&window)?;
     if version != VERSION {
         return Err(format!(
             "Studio Bridge version {version} is unsupported. This app provides version {VERSION}."
@@ -116,7 +146,6 @@ pub async fn studio_connect(
     }
     let started = Instant::now();
     log_startup(&app, "studio_connect started");
-    let manager = manager.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || manager.attach(events))
         .await
         .map_err(|error| error.to_string())?;
@@ -138,24 +167,18 @@ pub async fn studio_connect(
 #[tauri::command]
 pub async fn studio_send(
     window: WebviewWindow,
-    manager: State<'_, DeviceManager>,
     session: u64,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
-    check(&window)?;
-    let manager = manager.inner().clone();
+    let manager = check(&window)?;
     tauri::async_runtime::spawn_blocking(move || manager.send(session, bytes))
         .await
         .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub async fn studio_disconnect(
-    window: WebviewWindow,
-    manager: State<'_, DeviceManager>,
-    session: u64,
-) -> Result<(), String> {
-    check(&window)?;
+pub async fn studio_disconnect(window: WebviewWindow, session: u64) -> Result<(), String> {
+    let manager = check(&window)?;
     manager.detach(Some(session));
     Ok(())
 }
@@ -169,26 +192,54 @@ fn external(url: &Url) {
 }
 
 pub fn open(app: &AppHandle) {
+    open_target(app, None);
+}
+
+fn open_target(app: &AppHandle, id: Option<String>) {
     log_startup(app, "Studio open requested");
     #[cfg(debug_assertions)]
     let show_devtools = std::env::args().any(|argument| argument == "--studio-devtools");
     let handle = app.clone();
     let dispatch_log = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
+    let _task = tauri::async_runtime::spawn_blocking(move || {
         let callback_handle = handle.clone();
         // run_on_main_thread runs inline when called from the main thread.
         // Dispatch from a worker so WebView2 creation happens after the IPC callback returns.
         let dispatch = handle.run_on_main_thread(move || {
             let handle = callback_handle;
             log_startup(&handle, "main-thread callback entered");
-            if let Some(window) = handle.get_webview_window(WINDOW) {
-                log_startup(&handle, "existing Studio window focused");
+            let shared = handle.state::<crate::Shared>();
+            let (id, label) = {
+                let settings = shared.preferences.lock().unwrap();
+                let mut ports = shared.ports.lock().unwrap();
+                let id = id.unwrap_or_else(|| settings.primary_id(ports.serials.keys().next()));
+                let label = ports
+                    .windows
+                    .iter()
+                    .find(|(_, target)| **target == id)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| {
+                        static NEXT: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(1);
+                        format!(
+                            "{PREFIX}{}",
+                            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        )
+                    });
+                ports.windows.insert(label.clone(), id.clone());
+                (id, label)
+            };
+            if let Some(window) = handle.get_webview_window(&label) {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
                 return;
             }
-            let manager = handle.state::<DeviceManager>().inner().clone();
-            let reload = manager.clone();
+            let title = if id.is_empty() {
+                "nemu-link Studio".to_string()
+            } else {
+                format!("nemu-link Studio ({id})")
+            };
+            let reload_label = label.clone();
             let url = Url::parse(ORIGIN).expect("valid Studio origin");
             let initialization = format!(
                 "if (window.top === window && location.origin === {origin:?}) \
@@ -199,8 +250,8 @@ pub fn open(app: &AppHandle) {
             let page_log = handle.clone();
             let build_started = Instant::now();
             log_startup(&handle, "Studio WebView build started");
-            let window = WebviewWindowBuilder::new(&handle, WINDOW, WebviewUrl::External(url))
-                .title("nemu-link Studio")
+            let window = WebviewWindowBuilder::new(&handle, &label, WebviewUrl::External(url))
+                .title(title)
                 .inner_size(1160.0, 850.0)
                 .min_inner_size(560.0, 540.0)
                 .devtools(cfg!(debug_assertions))
@@ -214,7 +265,7 @@ pub fn open(app: &AppHandle) {
                         eprintln!("Studio WebView {:?}: {}", payload.event(), payload.url());
                     }
                     if payload.event() == PageLoadEvent::Started {
-                        reload.detach(None);
+                        detach(&page_log, &reload_label, false);
                     }
                 })
                 .on_navigation(|url| {
@@ -244,13 +295,15 @@ pub fn open(app: &AppHandle) {
                     if show_devtools {
                         window.open_devtools();
                     }
+                    let closed = handle.clone();
                     window.on_window_event(move |event| {
                         if matches!(event, WindowEvent::Destroyed) {
-                            manager.detach(None);
+                            detach(&closed, &label, true);
                         }
                     })
                 }
                 Err(error) => {
+                    detach(&handle, &label, true);
                     log_startup(
                         &handle,
                         &format!(

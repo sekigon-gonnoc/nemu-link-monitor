@@ -3,6 +3,6 @@
   "description": "Studio CDC session for the official Studio deployment",
   "local": false,
   "remote": { "urls": ["https://nemu-link-studio.pages.dev/*"] },
-  "webviews": ["studio"],
+  "webviews": ["studio-dongle-*"],
   "permissions": ["allow-studio-connect", "allow-studio-send", "allow-studio-disconnect"]
 }

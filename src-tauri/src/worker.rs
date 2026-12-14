@@ -1,7 +1,6 @@
 use crate::{
     battery_history::{encode_id, BatteryHistory, BatteryPoint},
     device::{discover, Battery, Dongle, ReadError, Report, ReportError, UsbStatus},
-    manager::DeviceManager,
     model::{now_ms, Monitor, Sample},
     rssi::DiagnosticStatus,
     Shared, WINDOW,
@@ -207,7 +206,6 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
         HidApi::disable_device_discovery();
     }
     let shared = app.state::<Shared>();
-    let main = app.state::<DeviceManager>();
     let mut api = None;
     let mut active = BTreeMap::<String, Dongle>::new();
     let mut connections = BTreeMap::<String, Connection>::new();
@@ -307,18 +305,11 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
                 .iter()
                 .map(|(id, d)| (id.clone(), d.serial.clone()))
                 .collect();
-            ports.route(&main, &settings);
-            let primary = settings.primary_id(active.keys().next());
-            // Queue observations while the editor target cannot change.
+            ports.route(&settings);
             for (id, report) in &reports {
                 let connection = connections.get_mut(id).unwrap();
                 if connection.request_rssi(report, has_window, settings.studio_rssi) {
-                    let manager = if *id == primary {
-                        Some(main.inner())
-                    } else {
-                        ports.secondary.get(id)
-                    };
-                    if let Some(manager) = manager {
+                    if let Some(manager) = ports.managers.get(id) {
                         pending.push((
                             id.clone(),
                             manager.observe(report.sides.map(|side| side.configured)),

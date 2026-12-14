@@ -211,8 +211,15 @@
       : `RSSI ${value} dBm`;
   }
 
-  function openStudio() {
-    void invoke('open_studio');
+  let studioError = $state('');
+
+  async function openStudio(id?: string) {
+    studioError = '';
+    try {
+      await invoke('open_studio', { id });
+    } catch (failure) {
+      studioError = t('Studioを開けませんでした。', 'Could not open Studio.') + ' ' + String(failure);
+    }
   }
 
   async function installStartupUpdate() {
@@ -244,10 +251,13 @@
     <nav aria-label={t('画面切り替え', 'Monitor pages')}>
       <button aria-current={page === 'details' ? 'page' : undefined} onclick={() => page = 'details'}>{t('詳細', 'Details')}</button>
       <button aria-current={page === 'settings' ? 'page' : undefined} onclick={() => page = 'settings'}>{t('設定', 'Settings')}</button>
-      <button onclick={openStudio}>{t('Studioを開く', 'Open Studio')}</button>
+      {#if page !== 'details' || !Object.keys(devices).length}
+        <button onclick={() => openStudio()}>{t('Studioを開く', 'Open Studio')}</button>
+      {/if}
     </nav>
   </header>
 
+  {#if studioError}<p class="panel" role="alert">{studioError}</p>{/if}
   {#if error}
     <p class="panel" role="alert">{t('モニターを開けませんでした。', 'Could not open the monitor.')} {error}</p>
   {:else if page === 'settings' && settings}
@@ -260,7 +270,7 @@
     />
   {:else if snapshot}
     {#if primary && !devices[primary]}
-      <p class="device-status">{dongleName(primary)} · {t('トレイ・Studioの対象が未接続です', 'Tray and Studio dongle is offline')}</p>
+      <p class="device-status">{dongleName(primary)} · {t('トレイの対象が未接続です', 'Tray dongle is offline')}</p>
     {/if}
     {#each groups.filter(group => devices[group.id]) as group (group.id)}
     {@const status = devices[group.id]}
@@ -270,7 +280,13 @@
       <span class:connected={status.usb === 'connected'} class="lamp"></span>
       <b>{dongleName(group.id)}</b> · {t(...usbLabels[status.usb])}
       {#if status.mock}<span class="mode">{t('モック', 'Mock')}</span>{/if}
-      {#if group.id === primary}<span class="mode">{t('トレイ・Studio', 'Tray · Studio')}</span>{/if}
+      {#if group.id === primary}<span class="mode">{t('トレイ', 'Tray')}</span>{/if}
+      <button class="open-studio" onclick={() => openStudio(group.id)}
+        aria-label={t('Studioを開く', 'Open Studio') + ' · ' + dongleName(group.id)}
+        disabled={status.usb !== 'connected' || group.id.startsWith('HID-')}
+        title={group.id.startsWith('HID-') ? t('固有のUSBシリアル番号が必要です', 'A unique USB serial number is required') : undefined}>
+        {t('Studioを開く', 'Open Studio')}
+      </button>
     </p>
     {#if status.usb === 'connected' && !status.batterySupported}
       <p class="muted">{t('このファームウェアでは残量と接続状態を取得できません。', 'Battery and keyboard connection status are unavailable on this firmware.')}</p>

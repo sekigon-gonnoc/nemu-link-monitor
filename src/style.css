@@ -102,3 +102,4 @@ p.muted { margin-bottom: 8px; }
 .meter.low div { background: var(--low); }
 .settings select { max-width: 55%; }
 .settings h2, .legend span { overflow-wrap: anywhere; }
+.device-status .open-studio { margin-inline-start: auto; padding: 5px 12px; color: var(--ink); }

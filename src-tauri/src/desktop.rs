@@ -1,6 +1,5 @@
 use crate::{
     device::UsbStatus,
-    manager::DeviceManager,
     model::Status,
     preferences::{Language, Preferences, Theme},
     Shared, WINDOW,
@@ -297,8 +296,7 @@ impl Tray {
                     let managers = app.state::<crate::Shared>();
                     let mut ports = managers.ports.lock().unwrap();
                     ports.released = !ports.released;
-                    app.state::<DeviceManager>().set_release(ports.released);
-                    for manager in ports.secondary.values() {
+                    for manager in ports.managers.values() {
                         manager.set_release(ports.released)
                     }
                 }
@@ -398,7 +396,8 @@ pub fn refresh(app: &AppHandle, snapshot: &crate::Snapshot, settings: &Preferenc
     }
 
     if let Some(tray) = app.try_state::<Tray>() {
-        tray.refresh(presentation, app.state::<DeviceManager>().is_released());
+        let released = app.state::<Shared>().ports.lock().unwrap().released;
+        tray.refresh(presentation, released);
     }
 }
 

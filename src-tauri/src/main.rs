@@ -44,42 +44,49 @@ struct Shared {
 #[derive(Default)]
 struct Ports {
     serials: BTreeMap<String, Option<String>>,
-    secondary: BTreeMap<String, DeviceManager>,
+    managers: BTreeMap<String, DeviceManager>,
+    windows: BTreeMap<String, String>,
     released: bool,
 }
 
 impl Ports {
-    fn route(&mut self, main: &DeviceManager, settings: &Preferences) {
-        let primary = settings.primary_id(self.serials.keys().next());
-        self.secondary.retain(|id, manager| {
-            let keep = self.serials.contains_key(id) && *id != primary;
+    fn route(&mut self, settings: &Preferences) {
+        self.managers.retain(|id, manager| {
+            let keep = self.serials.get(id).is_some_and(Option::is_some);
             if !keep {
                 manager.stop();
             }
             keep
         });
-        let target = |id: &str| {
-            self.serials.get(id).cloned().flatten().map(|serial| {
-                let port = settings.for_device(id).studio_port;
-                cdc::Target {
-                    serial,
-                    port: (!port.is_empty()).then_some(port),
-                }
-            })
-        };
-        main.select(target(&primary));
-        for id in self.serials.keys().filter(|id| **id != primary) {
-            if !self.secondary.contains_key(id) {
+        for (id, serial) in &self.serials {
+            let Some(serial) = serial else { continue };
+            if !self.managers.contains_key(id) {
                 let Ok(manager) = DeviceManager::start() else {
                     continue;
                 };
                 if self.released {
                     manager.set_release(true);
                 }
-                self.secondary.insert(id.clone(), manager);
+                self.managers.insert(id.clone(), manager);
             }
-            self.secondary[id].select(target(id));
+            let port = settings.for_device(id).studio_port;
+            self.managers[id].select(Some(cdc::Target {
+                serial: serial.clone(),
+                port: (!port.is_empty()).then_some(port),
+            }));
         }
+        // --studio can open before the first HID scan. Bind that window only once.
+        let default = settings.primary_id(self.serials.keys().next());
+        for id in self.windows.values_mut().filter(|id| id.is_empty()) {
+            id.clone_from(&default);
+        }
+    }
+
+    fn studio_manager(&self, label: &str) -> Option<DeviceManager> {
+        self.windows
+            .get(label)
+            .and_then(|id| self.managers.get(id))
+            .cloned()
     }
 }
 
@@ -151,11 +158,7 @@ fn save_preferences(
     {
         let mut current = state.preferences.lock().unwrap();
         settings.save(&app, &current)?;
-        state
-            .ports
-            .lock()
-            .unwrap()
-            .route(&app.state::<DeviceManager>(), &settings);
+        state.ports.lock().unwrap().route(&settings);
         *current = settings.clone();
     }
     let snapshot = state.snapshot.lock().unwrap().clone();
@@ -287,7 +290,6 @@ fn main() {
                     }
                 }
             }
-            app.manage(DeviceManager::start()?);
             let monitor = Monitor::new(mock);
             app.manage(desktop::Tray::new(&handle, monitor.status, &preferences)?);
             let (stop, receiver) = mpsc::channel();
@@ -328,13 +330,12 @@ fn main() {
         RunEvent::Exit => {
             let shared = app.state::<Shared>();
             let _ = shared.stop.send(());
-            for manager in shared.ports.lock().unwrap().secondary.values() {
+            for manager in shared.ports.lock().unwrap().managers.values() {
                 manager.stop();
             }
             for history in shared.histories.lock().unwrap().values() {
                 history.shutdown()
             }
-            app.state::<DeviceManager>().stop();
         }
         _ => {}
     });

@@ -193,7 +193,7 @@
       <span class="threshold"><input id="threshold" type="number" min="1" max="100" required bind:value={draft.lowThreshold} onchange={saveDraft} disabled={saving} /> %</span>
     </div>
     <label class="setting">
-      <span>{t('トレイ・Studioの対象', 'Tray and Studio dongle')}</span>
+      <span>{t('トレイの表示対象', 'Tray dongle')}</span>
       <select bind:value={draft.primary} onchange={saveDraft} disabled={saving}>
         <option value="">{t('自動（ID順）', 'Automatic (by ID)')}</option>
         {#each targets as id}<option value={id}>{dongleName(id)}</option>{/each}
