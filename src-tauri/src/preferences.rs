@@ -64,7 +64,9 @@ impl Profile {
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
     pub profiles: BTreeMap<String, Profile>,
+    // Empty rotates through connected dongles, "auto" keeps the first ID.
     pub primary: String,
+    pub show_disconnected_history: bool,
     pub autostart: bool,
     pub notifications: bool,
     pub swap_sides: bool,
@@ -83,6 +85,7 @@ impl Default for Preferences {
         Self {
             profiles: BTreeMap::new(),
             primary: String::new(),
+            show_disconnected_history: false,
             autostart: false,
             notifications: true,
             swap_sides: false,
@@ -100,7 +103,7 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn primary_id(&self, first: Option<&String>) -> String {
-        if self.primary.is_empty() {
+        if self.primary.is_empty() || self.primary == "auto" {
             first.cloned().unwrap_or_default()
         } else {
             self.primary.clone()
@@ -198,6 +201,8 @@ mod tests {
     fn existing_defaults_and_dongle_overrides_are_independent() {
         let mut settings: Preferences =
             serde_json::from_str(r#"{"batteryMinMv":3100,"batteryMaxMv":4100}"#).unwrap();
+        assert!(settings.primary.is_empty());
+        assert!(!settings.show_disconnected_history);
         let first = "USB-A".to_string();
         assert_eq!(settings.primary_id(Some(&first)), first);
         settings.primary = "USB-B".into();

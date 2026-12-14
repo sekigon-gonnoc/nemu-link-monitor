@@ -387,22 +387,12 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
             .collect();
         step = (step + 1) % 40;
         snapshot.histories = shared.histories.lock().unwrap().keys().cloned().collect();
-        let changed = {
-            let mut previous = shared.snapshot.lock().unwrap();
-            let changed = previous.first != snapshot.first
-                || previous.devices != snapshot.devices
-                || previous.histories != snapshot.histories
-                || previous.fallback != snapshot.fallback;
-            if changed {
-                snapshot.revision += 1;
-                *previous = snapshot.clone();
-            }
-            changed
-        };
-        let latest = shared.preferences.lock().unwrap().clone();
-        crate::desktop::refresh(&app, &snapshot, &latest);
-        if changed && app.get_webview_window(WINDOW).is_some() {
-            let _ = app.emit_to(WINDOW, "monitor-update", &snapshot);
+        if shared
+            .tray
+            .send(crate::desktop::TrayEvent::Monitor(snapshot.clone()))
+            .is_err()
+        {
+            break;
         }
         let delay = if mock {
             Duration::from_secs(2)

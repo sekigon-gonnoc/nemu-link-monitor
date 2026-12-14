@@ -192,7 +192,14 @@ fn external(url: &Url) {
 }
 
 pub fn open(app: &AppHandle) {
-    open_target(app, None);
+    let id = app
+        .state::<crate::Shared>()
+        .snapshot
+        .lock()
+        .unwrap()
+        .tray
+        .clone();
+    open_target(app, (!id.is_empty()).then_some(id));
 }
 
 fn open_target(app: &AppHandle, id: Option<String>) {

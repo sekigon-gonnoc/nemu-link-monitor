@@ -62,15 +62,21 @@
   let dark = $derived(settings?.theme === 'dark' || (settings?.theme !== 'light' && systemDark));
   let missing = $derived(t('未取得', 'Unavailable'));
   let devices = $derived(snapshot?.devices ?? {});
-  // Re-read the destination even if migration only changed an existing file.
-  let historyIds = $derived(JSON.stringify(snapshot?.histories ?? []));
+  function showHistory(id: string) {
+    return settings?.showDisconnectedHistory || devices[id]?.usb === 'connected';
+  }
+  // Include the first ID so completing migration reloads even an existing destination.
+  let historyKey = $derived(JSON.stringify({
+    first: snapshot?.first,
+    ids: snapshot?.histories.filter(showHistory) ?? [],
+  }));
   let firstId = $derived(snapshot?.first);
   let ids = $derived.by(() => {
     const first = firstId;
     const rest = [...new Set([...Object.keys(devices), ...(snapshot?.histories ?? [])])].sort();
     return first ? [first, ...rest.filter(id => id !== first)] : rest;
   });
-  let primary = $derived(settings?.primary || Object.keys(devices)[0]);
+  let primary = $derived(snapshot?.tray);
   let groups = $derived.by((): ChartGroup[] => {
     if (!settings) return [];
     return ids.map((id, i) => {
@@ -88,7 +94,7 @@
       return { id, points, profile, lines };
     });
   });
-  let chartGroups = $derived(groups.filter(group => group.points.length));
+  let chartGroups = $derived(groups.filter(group => group.points.length && showHistory(group.id)));
   function voltage(percent: number, profile: Profile): number {
     return Math.round(profile.batteryMinMv + (profile.batteryMaxMv - profile.batteryMinMv) * percent / 100);
   }
@@ -182,8 +188,7 @@
     const revisionAtRequest = batteryHistoryRevision;
     const to = Date.now();
     const from = to - batteryRange;
-    const histories = new Set<string>(JSON.parse(historyIds));
-    if (firstId) histories.add(firstId);
+    const histories: string[] = JSON.parse(historyKey).ids;
     for (const id of histories) {
       void invoke<BatteryPoint[]>('battery_history', { id, from, to }).then(points => {
         if (request !== historyRequest || (cleared.get(id) ?? 0) > revisionAtRequest) return;
@@ -251,13 +256,13 @@
     <nav aria-label={t('画面切り替え', 'Monitor pages')}>
       <button aria-current={page === 'details' ? 'page' : undefined} onclick={() => page = 'details'}>{t('詳細', 'Details')}</button>
       <button aria-current={page === 'settings' ? 'page' : undefined} onclick={() => page = 'settings'}>{t('設定', 'Settings')}</button>
-      {#if page !== 'details' || !Object.keys(devices).length}
+      {#if page === 'details' && !Object.keys(devices).length}
         <button onclick={() => openStudio()}>{t('Studioを開く', 'Open Studio')}</button>
       {/if}
     </nav>
   </header>
 
-  {#if studioError}<p class="panel" role="alert">{studioError}</p>{/if}
+  {#if page === 'details' && studioError}<p class="panel" role="alert">{studioError}</p>{/if}
   {#if error}
     <p class="panel" role="alert">{t('モニターを開けませんでした。', 'Could not open the monitor.')} {error}</p>
   {:else if page === 'settings' && settings}

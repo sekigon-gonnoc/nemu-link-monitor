@@ -15,7 +15,7 @@
 
   let draft = $state<Preferences>(untrack(() => $state.snapshot(settings)));
   let selected = $state(untrack(() => ids[0] ?? ''));
-  let targets = $derived([...new Set([...ids, ...Object.keys(draft.profiles), draft.primary].filter(Boolean))]);
+  let targets = $derived([...new Set([...ids, ...Object.keys(draft.profiles), draft.primary].filter(id => id && id !== 'auto'))]);
   let target = $derived(selected || targets[0] || '');
   $effect(() => {
     if (!selected && target) selected = target;
@@ -195,7 +195,8 @@
     <label class="setting">
       <span>{t('トレイの表示対象', 'Tray dongle')}</span>
       <select bind:value={draft.primary} onchange={saveDraft} disabled={saving}>
-        <option value="">{t('自動（ID順）', 'Automatic (by ID)')}</option>
+        <option value="">{t('10秒ごとに切り替え', 'Rotate every 10 seconds')}</option>
+        <option value="auto">{t('自動（ID順の先頭）', 'Automatic (first by ID)')}</option>
         {#each targets as id}<option value={id}>{dongleName(id)}</option>{/each}
       </select>
     </label>
@@ -238,6 +239,10 @@
   <div class="section-heading">
     <h2>{t('バッテリー履歴', 'Battery history')}</h2>
   </div>
+  <label class="setting">
+    <span>{t('未接続のドングルもグラフに表示', 'Show disconnected dongles on the graph')}</span>
+    <input type="checkbox" bind:checked={draft.showDisconnectedHistory} onchange={saveDraft} disabled={saving} />
+  </label>
   {#each ids as id (id)}
     <div class="setting">
       <span>{dongleName(id)}</span>

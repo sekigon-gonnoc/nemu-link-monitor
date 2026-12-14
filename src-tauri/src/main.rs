@@ -23,9 +23,10 @@ use tauri_plugin_updater::UpdaterExt as _;
 
 const WINDOW: &str = "monitor";
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 struct Snapshot {
     revision: u64,
+    tray: String,
     devices: BTreeMap<String, Status>,
     fallback: Status,
     histories: Vec<String>,
@@ -39,6 +40,7 @@ struct Shared {
     ports: Mutex<Ports>,
     history_dir: std::path::PathBuf,
     stop: mpsc::Sender<()>,
+    tray: mpsc::Sender<desktop::TrayEvent>,
 }
 
 #[derive(Default)]
@@ -161,8 +163,7 @@ fn save_preferences(
         state.ports.lock().unwrap().route(&settings);
         *current = settings.clone();
     }
-    let snapshot = state.snapshot.lock().unwrap().clone();
-    desktop::refresh(&app, &snapshot, &settings);
+    let _ = state.tray.send(desktop::TrayEvent::Refresh);
     if let Some(window) = app.get_webview_window(WINDOW) {
         let _ = window.set_theme(settings.theme.native());
     }
@@ -293,9 +294,11 @@ fn main() {
             let monitor = Monitor::new(mock);
             app.manage(desktop::Tray::new(&handle, monitor.status, &preferences)?);
             let (stop, receiver) = mpsc::channel();
+            let (tray, events) = mpsc::channel();
             app.manage(Shared {
                 snapshot: Mutex::new(Snapshot {
                     revision: 0,
+                    tray: String::new(),
                     first: None,
                     devices: BTreeMap::new(),
                     fallback: monitor.status,
@@ -306,7 +309,12 @@ fn main() {
                 history_dir,
                 ports: Mutex::default(),
                 stop,
+                tray,
             });
+            let tray_handle = handle.clone();
+            std::thread::Builder::new()
+                .name("nemu-tray".into())
+                .spawn(move || desktop::run_tray(tray_handle, events))?;
             std::thread::Builder::new()
                 .name("nemu-monitor".into())
                 .spawn(move || worker::run(handle, receiver, mock, mock_single, multi))?;
@@ -330,6 +338,7 @@ fn main() {
         RunEvent::Exit => {
             let shared = app.state::<Shared>();
             let _ = shared.stop.send(());
+            let _ = shared.tray.send(desktop::TrayEvent::Exit);
             for manager in shared.ports.lock().unwrap().managers.values() {
                 manager.stop();
             }

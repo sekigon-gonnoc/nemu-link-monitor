@@ -8,6 +8,7 @@ export type Profile = Pick<Preferences, 'batteryMinMv' | 'batteryMaxMv' | 'swapS
 
 export interface Preferences {
   primary: string;
+  showDisconnectedHistory: boolean;
   profiles: Record<string, Profile>;
   autostart: boolean;
   notifications: boolean;
@@ -50,6 +51,7 @@ export interface BatteryPoint {
 
 export interface Snapshot {
   revision: number;
+  tray: string;
   devices: Record<string, Status>;
   fallback: Status;
   histories: string[];

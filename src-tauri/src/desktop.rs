@@ -4,7 +4,13 @@ use crate::{
     preferences::{Language, Preferences, Theme},
     Shared, WINDOW,
 };
-use std::sync::Mutex;
+use std::{
+    sync::{
+        mpsc::{Receiver, RecvTimeoutError},
+        Mutex,
+    },
+    time::{Duration, Instant},
+};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -296,6 +302,7 @@ impl Tray {
                     let managers = app.state::<crate::Shared>();
                     let mut ports = managers.ports.lock().unwrap();
                     ports.released = !ports.released;
+                    let _ = managers.tray.send(TrayEvent::Refresh);
                     for manager in ports.managers.values() {
                         manager.set_release(ports.released)
                     }
@@ -382,14 +389,93 @@ fn release_label(language: Language, released: bool) -> &'static str {
     }
 }
 
-pub fn refresh(app: &AppHandle, snapshot: &crate::Snapshot, settings: &Preferences) {
-    let id = settings.primary_id(snapshot.devices.keys().next());
+pub enum TrayEvent {
+    Monitor(crate::Snapshot),
+    Refresh,
+    Exit,
+}
+
+const ROTATION_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Rotation {
+    id: String,
+    deadline: Option<Instant>,
+}
+
+impl Rotation {
+    fn update(&mut self, settings: &Preferences, connected: &[&String], now: Instant) {
+        let first = connected.first().copied();
+        if !settings.primary.is_empty() || connected.len() < 2 {
+            self.id = settings.primary_id(first);
+            self.deadline = None;
+            return;
+        }
+        let index = connected.iter().position(|id| **id == self.id);
+        if let (Some(i), Some(deadline)) = (index, self.deadline) {
+            if now < deadline {
+                return;
+            }
+            self.id = connected[(i + 1) % connected.len()].clone();
+        } else {
+            self.id = connected[0].clone();
+        }
+        self.deadline = Some(now + ROTATION_INTERVAL);
+    }
+}
+
+// One publisher keeps the native tray, Studio target and Monitor badge in sync.
+// A separate deadline lets rotation continue during USB reads and with no WebView.
+pub fn run_tray(app: AppHandle, events: Receiver<TrayEvent>) {
+    let shared = app.state::<Shared>();
+    let mut snapshot = shared.snapshot.lock().unwrap().clone();
+    let mut rotation = Rotation::default();
+    loop {
+        let event = match rotation.deadline {
+            Some(deadline) => {
+                events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match event {
+            Ok(TrayEvent::Monitor(next)) => snapshot = next,
+            Ok(TrayEvent::Refresh) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(TrayEvent::Exit) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let settings = shared.preferences.lock().unwrap().clone();
+        let connected: Vec<_> = snapshot
+            .devices
+            .iter()
+            .filter_map(|(id, s)| (s.usb == UsbStatus::Connected).then_some(id))
+            .collect();
+        rotation.update(&settings, &connected, Instant::now());
+        snapshot.tray.clone_from(&rotation.id);
+        let changed = {
+            let mut previous = shared.snapshot.lock().unwrap();
+            snapshot.revision = previous.revision;
+            if *previous == snapshot {
+                false
+            } else {
+                snapshot.revision += 1;
+                *previous = snapshot.clone();
+                true
+            }
+        };
+        refresh(&app, &snapshot, &settings);
+        if changed && app.get_webview_window(WINDOW).is_some() {
+            let _ = app.emit_to(WINDOW, "monitor-update", &snapshot);
+        }
+    }
+}
+
+fn refresh(app: &AppHandle, snapshot: &crate::Snapshot, settings: &Preferences) {
+    let id = &snapshot.tray;
     let status = snapshot
         .devices
-        .get(&id)
+        .get(id)
         .copied()
         .unwrap_or(snapshot.fallback);
-    let mut presentation = Presentation::new(status, &settings.for_device(&id));
+    let mut presentation = Presentation::new(status, &settings.for_device(id));
     if !id.is_empty() {
         presentation.lines[0] = format!("nemu-link Dongle ({id}) · {}", presentation.lines[0]);
         presentation.tooltip = format!("nemu-link Dongle ({id})\n{}", presentation.tooltip);
@@ -450,7 +536,35 @@ pub fn toggle_details(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::rssi_bars;
+    use super::*;
+
+    #[test]
+    fn tray_rotation_respects_deadline_disconnects_and_fixed_targets() {
+        let mut settings = Preferences::default();
+        let mut rotation = Rotation::default();
+        let [a, b, c] = ["USB-A", "USB-B", "USB-C"].map(String::from);
+        let start = Instant::now();
+        let all = [&a, &b, &c];
+        for (second, expected) in [(0, &a), (9, &a), (10, &b), (19, &b), (20, &c), (30, &a)] {
+            rotation.update(&settings, &all, start + Duration::from_secs(second));
+            assert_eq!(&rotation.id, expected);
+        }
+        rotation.update(&settings, &[&b, &c], start + Duration::from_secs(31));
+        assert_eq!(rotation.id, b);
+        rotation.update(&settings, &[&c], start + Duration::from_secs(32));
+        assert_eq!(rotation.id, c);
+        assert!(rotation.deadline.is_none());
+        rotation.update(&settings, &[], start + Duration::from_secs(33));
+        assert!(rotation.id.is_empty());
+        settings.primary = b.clone();
+        rotation.update(&settings, &[&a, &c], start + Duration::from_secs(34));
+        assert_eq!(rotation.id, b);
+        assert!(rotation.deadline.is_none());
+        settings.primary = "auto".into();
+        rotation.update(&settings, &all, start + Duration::from_secs(35));
+        assert_eq!(rotation.id, a);
+        assert!(rotation.deadline.is_none());
+    }
 
     #[test]
     fn rssi_tooltip_uses_three_strength_levels() {
