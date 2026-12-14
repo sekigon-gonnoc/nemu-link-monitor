@@ -78,6 +78,12 @@ dbus-run-session -- npm run tauri -- dev -- -- --mock --show
 
 `--mock-multi --show` で分割キーボードと単体キーボードの2台分を表示できます。モックの履歴は画面内で生成し、実機の履歴には書き込みません。
 
+## 設定ファイル
+
+アプリデータディレクトリの `settings.json` には、ルートに整数の `version`（現行は `1`）と `preferences` を保存します。電圧範囲・左右入れ替え・Studioポートは `preferences.profiles` のドングルID別に保持します。`primary` の空文字は巡回、`auto` はID順の先頭、ドングルIDは固定指定です。
+
+`version` のない旧ファイルは読み込み時に変換します。第一ドングルが未確定の場合のみ、旧版の個別設定を `pendingFirstProfile` に保持して初回検出時に移します。未対応のバージョンやスキーマ不一致の場合は設定ファイルを上書きせず起動時にエラーを返します。
+
 ## 実装概要
 
 - フロントエンドはSvelte 5、TypeScript、Vite、uPlotです。Rust側はTauri 2で、HID、CDC、トレイ、通知、設定保存を扱います。

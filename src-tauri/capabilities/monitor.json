@@ -11,6 +11,7 @@
     "allow-snapshot",
     "allow-battery-history",
     "allow-clear-battery-history",
+    "allow-delete-dongle",
     "allow-preferences",
     "allow-app-version",
     "allow-save-preferences",

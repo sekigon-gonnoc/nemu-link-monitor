@@ -4,22 +4,28 @@ export type Page = 'details' | 'settings';
 export type Usb = 'disconnected' | 'unavailable' | 'unsupported' | 'connected';
 export type Diagnostic = 'waiting' | 'disabled' | 'noPort' | 'busy' | 'locked' | 'unsupported' | 'available' | 'released' | 'timedOut' | 'deferred';
 
-export type Profile = Pick<Preferences, 'batteryMinMv' | 'batteryMaxMv' | 'swapSides' | 'studioPort'>;
+export interface Profile {
+  swapSides: boolean;
+  batteryMinMv: number;
+  batteryMaxMv: number;
+  studioPort: string;
+}
+
+export const defaultProfile: Profile = {
+  swapSides: false, batteryMinMv: 3300, batteryMaxMv: 4200, studioPort: '',
+};
 
 export interface Preferences {
+  pendingFirstProfile?: Profile;
   primary: string;
   showDisconnectedHistory: boolean;
   profiles: Record<string, Profile>;
   autostart: boolean;
   notifications: boolean;
-  swapSides: boolean;
   lowThreshold: number;
-  batteryMinMv: number;
-  batteryMaxMv: number;
   theme: Theme;
   language: Language;
   studioRssi: boolean;
-  studioPort: string;
   checkUpdatesOnStartup: boolean;
 }
 

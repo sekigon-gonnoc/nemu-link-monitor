@@ -4,6 +4,7 @@ fn main() {
             "snapshot",
             "battery_history",
             "clear_battery_history",
+            "delete_dongle",
             "preferences",
             "app_version",
             "save_preferences",

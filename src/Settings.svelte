@@ -2,14 +2,16 @@
   import { onMount, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { dongleName, translate } from './strings';
+  import { defaultProfile } from './types';
   import type { Preferences, UpdateCheck, Profile } from './types';
   import licenseText from '../LICENSE?raw';
 
-  let { settings, startupUpdate, startupUpdateError, onSave, ids }: {
+  let { settings, startupUpdate, startupUpdateError, onSave, ids, connected }: {
     settings: Preferences;
     startupUpdate?: UpdateCheck;
     startupUpdateError?: string;
-    onSave: (settings: Preferences) => void;
+    onSave: (settings: Preferences, deleted?: string) => void;
+    connected: string[];
     ids: string[];
   } = $props();
 
@@ -21,7 +23,17 @@
     if (!selected && target) selected = target;
   });
   let clearId = $state('');
-  let profile = $derived<Profile>(draft.profiles[target] ?? draft);
+  let removing = $state(false);
+  let canRemove = $derived(target !== '' && !connected.includes(target));
+  $effect(() => {
+    if (draft.pendingFirstProfile && !settings.pendingFirstProfile && Object.keys(settings.profiles).length) {
+      for (const [id, saved] of Object.entries(settings.profiles)) {
+        draft.profiles[id] ??= $state.snapshot(saved);
+      }
+      delete draft.pendingFirstProfile;
+    }
+  });
+  let profile = $derived<Profile>(draft.profiles[target] ?? (!target ? draft.pendingFirstProfile : undefined) ?? defaultProfile);
 
   let saving = $state(false);
   let saveError = $state('');
@@ -60,7 +72,7 @@
     const { batteryMaxMv, batteryMinMv, swapSides, studioPort } = profile;
     const next = { batteryMaxMv, batteryMinMv, swapSides, studioPort, [key]: value };
     if (target) draft.profiles[target] = next;
-    else Object.assign(draft, next);
+    else draft.pendingFirstProfile = next;
     saveDraft();
   }
 
@@ -72,7 +84,7 @@
       saving = false;
       return;
     }
-    if ([next, ...Object.values(next.profiles)].some(p =>
+    if ([next.pendingFirstProfile ?? defaultProfile, ...Object.values(next.profiles)].some(p =>
       !Number.isInteger(p.batteryMinMv) || !Number.isInteger(p.batteryMaxMv)
       || p.batteryMinMv < 1 || p.batteryMaxMv > 10000 || p.batteryMinMv >= p.batteryMaxMv)) {
       saveError = t('最小電圧と最大電圧は、1〜10000 mVの範囲で最小値を小さくしてください。', 'Set minimum and maximum voltages from 1 to 10000 mV, with minimum below maximum.');
@@ -134,7 +146,14 @@
     clearingHistory = true;
     clearHistoryError = '';
     try {
-      await invoke('clear_battery_history', { id: clearId });
+      if (removing) {
+        const saved = await invoke<Preferences>('delete_dongle', { id: clearId });
+        draft = $state.snapshot(saved);
+        selected = '';
+        onSave(saved, clearId);
+      } else {
+        await invoke('clear_battery_history', { id: clearId });
+      }
       clearDialog.close();
     } catch (error) {
       clearHistoryError = String(error);
@@ -211,7 +230,7 @@
   <div class="section-heading">
     <h2>{t('ドングル別設定', 'Dongle settings')}</h2>
     <select aria-label={t('設定対象', 'Configure dongle')} value={target} onchange={e => selected = e.currentTarget.value} disabled={saving}>
-      {#if !targets.length}<option value="">{t('初期値', 'Defaults')}</option>{/if}
+      {#if !targets.length}<option value="">{t('最初に接続するドングル', 'First dongle')}</option>{/if}
       {#each targets as id}<option value={id}>{dongleName(id)}</option>{/each}
     </select>
   </div>
@@ -232,6 +251,15 @@
       <span class="setting-label"><label for="port">{t('Studioポート', 'Studio port')}</label><span class="setting-description">{t('通常は自動検出。同じドングルのStudioポートを指定できます', 'Auto-detected by default; specify this dongle’s Studio port if needed')}</span></span>
       <input id="port" type="text" value={profile.studioPort} placeholder={t('自動検出', 'Auto-detect')} onchange={e => changeProfile('studioPort', e)} disabled={target.startsWith('HID-') || saving} />
     </div>
+    {#if canRemove}
+      <div class="setting">
+        <span>{t('未接続', 'Offline')}</span>
+        <button type="button" class="danger remove-dongle" disabled={saving || clearingHistory}
+          onclick={() => { removing = true; clearId = target; clearHistoryError = ''; clearDialog.showModal(); }}>
+          {t('ドングルを削除', 'Delete dongle')}
+        </button>
+      </div>
+    {/if}
   </fieldset>
 </section>
 
@@ -248,20 +276,30 @@
       <span>{dongleName(id)}</span>
       <button class="danger" type="button" disabled={id.startsWith('Mock-') || clearingHistory}
         aria-label={t('履歴を削除', 'Clear history') + ' · ' + dongleName(id)}
-        onclick={() => { clearId = id; clearHistoryError = ''; clearDialog.showModal(); }}>
+        onclick={() => { removing = false; clearId = id; clearHistoryError = ''; clearDialog.showModal(); }}>
         {t('履歴を削除', 'Clear history')}
       </button>
     </div>
   {/each}
   <p class="muted history-note">{t('バッテリー履歴を最長1年間保存します。', 'Battery history is kept for up to one year.')}</p>
   <dialog bind:this={clearDialog}>
-    <h2>{t('バッテリーデータを削除しますか？', 'Clear battery history?')}</h2>
-    <p><b>{dongleName(clearId)}</b> · {t('このドングルのバッテリー履歴だけを削除します。この操作は取り消せません。', 'Only this dongle’s battery history will be deleted. This cannot be undone.')}</p>
-    {#if clearHistoryError}<p role="alert" class="clear-error">{t('履歴を削除できませんでした。', 'Could not clear the history.')}: {clearHistoryError}</p>{/if}
+    {#if removing}
+      <h2>{t('ドングルを削除しますか？', 'Delete dongle?')}</h2>
+      <p><b>{dongleName(clearId)}</b></p>
+      <p>{t('このドングルの設定とバッテリー履歴を削除します。この操作は取り消せません。', 'This permanently deletes this dongle’s settings and battery history.')}</p>
+      {#if draft.primary === clearId}
+        <p>{t('トレイの表示は10秒ごとの自動切り替えに戻ります。', 'The tray will return to automatic rotation every 10 seconds.')}</p>
+      {/if}
+      {#if connected.includes(clearId)}<p role="alert">{t('再接続されたため削除できません。', 'The dongle reconnected and cannot be deleted.')}</p>{/if}
+    {:else}
+      <h2>{t('バッテリーデータを削除しますか？', 'Clear battery history?')}</h2>
+      <p><b>{dongleName(clearId)}</b> · {t('このドングルのバッテリー履歴だけを削除します。この操作は取り消せません。', 'Only this dongle’s battery history will be deleted. This cannot be undone.')}</p>
+    {/if}
+    {#if clearHistoryError}<p role="alert" class="clear-error">{t('削除できませんでした。', 'Could not delete.')}: {clearHistoryError}</p>{/if}
     <div class="dialog-actions">
       <button type="button" onclick={() => clearDialog.close()} disabled={clearingHistory}>{t('キャンセル', 'Cancel')}</button>
-      <button class="danger" type="button" onclick={clearHistory} disabled={clearingHistory}>
-        {clearingHistory ? t('削除中…', 'Clearing…') : t('削除', 'Clear')}
+      <button class="danger" type="button" onclick={clearHistory} disabled={clearingHistory || (removing && connected.includes(clearId))}>
+        {clearingHistory ? t('削除中…', 'Clearing…') : t('削除', 'Delete')}
       </button>
     </div>
   </dialog>

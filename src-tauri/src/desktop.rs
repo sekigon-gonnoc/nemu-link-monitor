@@ -36,7 +36,7 @@ struct Icon {
 }
 
 impl Icon {
-    fn new(status: Status, preferences: &Preferences) -> Self {
+    fn new(status: Status, preferences: &Preferences, swap_sides: bool) -> Self {
         let mut meters = status.sides.map(|side| {
             if status.usb != UsbStatus::Connected {
                 return Meter::LowDongle;
@@ -56,7 +56,7 @@ impl Icon {
                 None => Meter::Missing,
             }
         });
-        if preferences.swap_sides && status.sides[1].configured != Some(false) {
+        if swap_sides && status.sides[1].configured != Some(false) {
             meters.swap(0, 1);
         }
         Self {
@@ -156,7 +156,7 @@ struct Presentation {
 }
 
 impl Presentation {
-    fn new(status: Status, settings: &Preferences) -> Self {
+    fn new(status: Status, settings: &Preferences, swap_sides: bool) -> Self {
         let l = settings.language;
         let usb = match status.usb {
             UsbStatus::Connected => l.text("ドングル接続済み", "Dongle connected"),
@@ -170,7 +170,7 @@ impl Presentation {
             } else {
                 l.text("右", "Right")
             };
-            let source = if settings.swap_sides && status.sides[1].configured != Some(false) {
+            let source = if swap_sides && status.sides[1].configured != Some(false) {
                 1 - index
             } else {
                 index
@@ -195,7 +195,7 @@ impl Presentation {
             } else {
                 l.text("右", "Right")
             };
-            let source = if settings.swap_sides && status.sides[1].configured != Some(false) {
+            let source = if swap_sides && status.sides[1].configured != Some(false) {
                 1 - index
             } else {
                 index
@@ -211,7 +211,7 @@ impl Presentation {
             )
         };
         Self {
-            icon: Icon::new(status, settings),
+            icon: Icon::new(status, settings, swap_sides),
             lines: [usb.into(), side_line(0), side_line(1)],
             language: l,
             tooltip: format!("{APP_NAME}\n{}\n{}", tooltip_line(0), tooltip_line(1)),
@@ -239,7 +239,7 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(app: &AppHandle, status: Status, settings: &Preferences) -> tauri::Result<Self> {
-        let initial = Presentation::new(status, settings);
+        let initial = Presentation::new(status, settings, false);
         let line = |index: usize| MenuItem::new(app, &initial.lines[index], false, None::<&str>);
         let lines = [line(0)?, line(1)?, line(2)?];
         let l = settings.language;
@@ -405,9 +405,11 @@ struct Rotation {
 
 impl Rotation {
     fn update(&mut self, settings: &Preferences, connected: &[&String], now: Instant) {
-        let first = connected.first().copied();
-        if !settings.primary.is_empty() || connected.len() < 2 {
-            self.id = settings.primary_id(first);
+        if settings.primary == "auto"
+            || connected.iter().any(|id| **id == settings.primary)
+            || connected.len() < 2
+        {
+            self.id = settings.primary_id(connected.iter().copied());
             self.deadline = None;
             return;
         }
@@ -475,7 +477,7 @@ fn refresh(app: &AppHandle, snapshot: &crate::Snapshot, settings: &Preferences) 
         .get(id)
         .copied()
         .unwrap_or(snapshot.fallback);
-    let mut presentation = Presentation::new(status, &settings.for_device(id));
+    let mut presentation = Presentation::new(status, settings, settings.for_device(id).swap_sides);
     if !id.is_empty() {
         presentation.lines[0] = format!("nemu-link Dongle ({id}) · {}", presentation.lines[0]);
         presentation.tooltip = format!("nemu-link Dongle ({id})\n{}", presentation.tooltip);
@@ -558,10 +560,15 @@ mod tests {
         assert!(rotation.id.is_empty());
         settings.primary = b.clone();
         rotation.update(&settings, &[&a, &c], start + Duration::from_secs(34));
+        assert_eq!(rotation.id, a);
+        rotation.update(&settings, &[&a, &c], start + Duration::from_secs(44));
+        assert_eq!(rotation.id, c);
+        assert_eq!(settings.primary, b);
+        rotation.update(&settings, &all, start + Duration::from_secs(45));
         assert_eq!(rotation.id, b);
         assert!(rotation.deadline.is_none());
         settings.primary = "auto".into();
-        rotation.update(&settings, &all, start + Duration::from_secs(35));
+        rotation.update(&settings, &all, start + Duration::from_secs(46));
         assert_eq!(rotation.id, a);
         assert!(rotation.deadline.is_none());
     }

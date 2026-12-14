@@ -219,7 +219,7 @@ fn open_target(app: &AppHandle, id: Option<String>) {
             let (id, label) = {
                 let settings = shared.preferences.lock().unwrap();
                 let mut ports = shared.ports.lock().unwrap();
-                let id = id.unwrap_or_else(|| settings.primary_id(ports.serials.keys().next()));
+                let id = id.unwrap_or_else(|| settings.primary_id(ports.serials.keys()));
                 let label = ports
                     .windows
                     .iter()

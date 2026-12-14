@@ -17,7 +17,6 @@ tauri = { version = "2", default-features = false, features = ["wry", "tray-icon
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-store = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 

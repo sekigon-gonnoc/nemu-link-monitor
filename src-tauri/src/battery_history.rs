@@ -436,6 +436,44 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+// Stage only this device's files so a failed settings save can be rolled back.
+pub fn remove_device(
+    root: &Path,
+    id: &str,
+    first: bool,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let path = root.join(encode_id(id));
+    let marker = root.join("first-dongle");
+    let staging = root.join(format!(".removing-{}-{}", encode_id(id), now_ms()));
+    let mut moved = Vec::new();
+    let result = (|| {
+        for source in [Some(path), first.then_some(marker)].into_iter().flatten() {
+            if !source.try_exists().map_err(|e| e.to_string())? {
+                continue;
+            }
+            fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+            let destination = staging.join(source.file_name().unwrap());
+            fs::rename(&source, &destination).map_err(|e| e.to_string())?;
+            moved.push((source, destination));
+        }
+        save()
+    })();
+    if let Err(error) = result {
+        for (source, destination) in moved.into_iter().rev() {
+            fs::rename(destination, source).map_err(|e| format!("{error}; rollback: {e}"))?;
+        }
+        let _ = fs::remove_dir(staging);
+        return Err(error);
+    }
+    if !moved.is_empty() {
+        if let Err(e) = fs::remove_dir_all(staging) {
+            eprintln!("battery history cleanup: {e}");
+        }
+    }
+    Ok(())
+}
+
 // Keep the first detected ID independent of the tray choice and of log deletion.
 pub fn first_device(root: &Path, detected: Option<&str>) -> io::Result<Option<String>> {
     let marker = root.join("first-dongle");
@@ -521,6 +559,26 @@ pub fn decode_id(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_removal_is_scoped_and_restores_logs_on_save_failure() {
+        let root =
+            std::env::temp_dir().join(format!("nemu-delete-{}-{}", std::process::id(), now_ms()));
+        first_device(&root, Some("USB-B")).unwrap();
+        let [a, b] = ["USB-A", "USB-B"].map(|id| root.join(encode_id(id)));
+        for dir in [&a, &b] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("2026-12.jsonl"), "data").unwrap();
+        }
+        assert!(remove_device(&root, "USB-B", true, || Err("save failed".into())).is_err());
+        assert_eq!(first_device(&root, None).unwrap().unwrap(), "USB-B");
+        assert!(b.join("2026-12.jsonl").is_file());
+        remove_device(&root, "USB-B", true, || Ok(())).unwrap();
+        assert_eq!(first_device(&root, None).unwrap(), None);
+        assert!(!b.exists());
+        assert!(a.join("2026-12.jsonl").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn migration_preserves_first_id_and_merges_overlapping_months_once() {
         let root = std::env::temp_dir().join(format!(

@@ -2,13 +2,14 @@ use crate::{
     battery_history::{encode_id, BatteryHistory, BatteryPoint},
     device::{discover, Battery, Dongle, ReadError, Report, ReportError, UsbStatus},
     model::{now_ms, Monitor, Sample},
+    preferences::Preferences,
     rssi::DiagnosticStatus,
     Shared, WINDOW,
 };
 use hidapi::HidApi;
 use std::{
     collections::BTreeMap,
-    sync::mpsc::Receiver,
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
@@ -201,7 +202,65 @@ impl Shared {
     }
 }
 
-pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, multi: bool) {
+pub enum Command {
+    Exit,
+    Delete {
+        id: String,
+        reply: Sender<Result<Preferences, String>>,
+    },
+}
+
+// Only the HID worker can remove a device. It has just enumerated HID again and
+// cannot concurrently recreate the history worker or write another sample.
+fn delete_dongle(
+    app: &AppHandle,
+    shared: &Shared,
+    id: &str,
+    first: &mut Option<String>,
+) -> Result<Preferences, String> {
+    let mut current = shared.preferences.lock().unwrap();
+    let mut histories = shared.histories.lock().unwrap();
+    if id.is_empty()
+        || id == "auto"
+        || (!histories.contains_key(id)
+            && !current.profiles.contains_key(id)
+            && current.primary != id)
+    {
+        return Err("Unknown dongle".into());
+    }
+    let mut next = current.clone();
+    next.forget(id);
+    let is_first = first.as_deref() == Some(id);
+    if let Some(history) = histories.remove(id) {
+        history.shutdown();
+    }
+    let directory = shared.history_dir.join(encode_id(id));
+    let result = crate::battery_history::remove_device(&shared.history_dir, id, is_first, || {
+        next.save(app, &current)
+    });
+    if let Err(e) = result {
+        if directory.is_dir() {
+            histories.insert(
+                id.into(),
+                BatteryHistory::start(directory).map_err(|e| e.to_string())?,
+            );
+        }
+        return Err(e);
+    }
+    if is_first {
+        *first = None;
+    }
+    *current = next.clone();
+    Ok(next)
+}
+
+pub fn run(
+    app: AppHandle,
+    commands: Receiver<Command>,
+    mock: bool,
+    mock_single: bool,
+    multi: bool,
+) {
     if !mock {
         HidApi::disable_device_discovery();
     }
@@ -211,6 +270,7 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
     let mut connections = BTreeMap::<String, Connection>::new();
     let mut step = 0;
     let mut first = None;
+    let mut deletion: Option<(String, Sender<Result<Preferences, String>>)> = None;
     let mut snapshot = shared.snapshot.lock().unwrap().clone();
     loop {
         let started = Instant::now();
@@ -234,6 +294,7 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
             status = api.as_mut().map_or(UsbStatus::Unavailable, |api| {
                 discover(api, &mut active, &mut order)
             });
+            let scanned = status != UsbStatus::Unavailable;
             active.retain(|id, dongle| match dongle.read() {
                 Ok(report) => {
                     reports.insert(id.clone(), report);
@@ -265,6 +326,26 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
                 }
                 false
             });
+            if let Some((id, reply)) = deletion.take() {
+                let result = if !scanned || order.contains(&id) || active.contains_key(&id) {
+                    Err("Dongle connected or USB scan unavailable".into())
+                } else if first.as_ref() == Some(&id) && snapshot.first.is_none() {
+                    Err("History migration has not completed".into())
+                } else {
+                    delete_dongle(&app, &shared, &id, &mut first)
+                };
+                if result.is_ok() {
+                    if snapshot.first.as_ref() == Some(&id) {
+                        snapshot.first = None;
+                    }
+                    let _ = app.emit_to(
+                        WINDOW,
+                        "battery-history-update",
+                        (&id, Vec::<BatteryPoint>::new()),
+                    );
+                }
+                let _ = reply.send(result);
+            }
             if snapshot.first.is_none() {
                 if first.is_none() {
                     let detected = order.iter().find(|id| reports.contains_key(*id));
@@ -281,7 +362,21 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
                         .ensure_history(id)
                         .and_then(|history| history.import_legacy())
                     {
-                        Ok(()) => snapshot.first = Some(id.clone()),
+                        Ok(()) => {
+                            let mut current = shared.preferences.lock().unwrap();
+                            let mut next = current.clone();
+                            if !next.bind_first(id) {
+                                snapshot.first = Some(id.clone());
+                            } else {
+                                match next.save(&app, &current) {
+                                    Ok(()) => {
+                                        *current = next;
+                                        snapshot.first = Some(id.clone());
+                                    }
+                                    Err(e) => eprintln!("first dongle settings: {e}"),
+                                }
+                            }
+                        }
                         Err(e) => eprintln!("legacy history {id}: {e}"),
                     }
                 }
@@ -320,12 +415,11 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
             settings.clone()
         };
         for (id, connection) in &mut connections {
-            let preferences = settings.for_device(id);
             if mock {
                 mock_tick(
                     &mut connection.monitor,
                     step,
-                    preferences.studio_rssi,
+                    settings.studio_rssi,
                     mock_single || id == "Mock-B",
                 );
             } else {
@@ -334,8 +428,8 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
             }
             let monitor = &mut connection.monitor;
             let alerts = monitor.low_battery(
-                preferences.notifications,
-                preferences.low_threshold,
+                settings.notifications,
+                settings.low_threshold,
                 if mock {
                     [true; 2]
                 } else {
@@ -344,8 +438,8 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
             );
             for (index, alert) in alerts.into_iter().enumerate() {
                 if let Some(level) = alert {
-                    let language = preferences.language;
-                    let display_index = if preferences.swap_sides
+                    let language = settings.language;
+                    let display_index = if settings.for_device(id).swap_sides
                         && monitor.status.sides[1].configured != Some(false)
                     {
                         1 - index
@@ -400,11 +494,16 @@ pub fn run(app: AppHandle, stop: Receiver<()>, mock: bool, mock_single: bool, mu
             HID_INTERVAL
         }
         .saturating_sub(started.elapsed());
-        if !matches!(
-            stop.recv_timeout(delay),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ) {
-            break;
+        match commands.recv_timeout(delay) {
+            Ok(Command::Delete { id, reply }) => {
+                if mock {
+                    let _ = reply.send(Err("Cannot delete devices in mock mode".into()));
+                } else {
+                    deletion = Some((id, reply));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            _ => break,
         }
     }
 }

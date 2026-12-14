@@ -39,7 +39,7 @@ struct Shared {
     histories: Mutex<BTreeMap<String, BatteryHistory>>,
     ports: Mutex<Ports>,
     history_dir: std::path::PathBuf,
-    stop: mpsc::Sender<()>,
+    commands: mpsc::Sender<worker::Command>,
     tray: mpsc::Sender<desktop::TrayEvent>,
 }
 
@@ -78,7 +78,7 @@ impl Ports {
             }));
         }
         // --studio can open before the first HID scan. Bind that window only once.
-        let default = settings.primary_id(self.serials.keys().next());
+        let default = settings.primary_id(self.serials.keys());
         for id in self.windows.values_mut().filter(|id| id.is_empty()) {
             id.clone_from(&default);
         }
@@ -142,6 +142,18 @@ async fn clear_battery_history(
 }
 
 #[tauri::command]
+async fn delete_dongle(state: State<'_, Shared>, id: String) -> Result<Preferences, String> {
+    let (reply, rx) = mpsc::channel();
+    state
+        .commands
+        .send(worker::Command::Delete { id, reply })
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string())?)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn preferences(state: State<'_, Shared>) -> Preferences {
     state.preferences.lock().unwrap().clone()
 }
@@ -159,6 +171,18 @@ fn save_preferences(
 ) -> Result<Preferences, String> {
     {
         let mut current = state.preferences.lock().unwrap();
+        // An older form may still be open when the first HID scan completes.
+        if current.pending_first_profile.is_none()
+            && !current.profiles.is_empty()
+            && settings.pending_first_profile.take().is_some()
+        {
+            for (id, profile) in &current.profiles {
+                settings
+                    .profiles
+                    .entry(id.clone())
+                    .or_insert_with(|| profile.clone());
+            }
+        }
         settings.save(&app, &current)?;
         state.ports.lock().unwrap().route(&settings);
         *current = settings.clone();
@@ -252,13 +276,13 @@ fn main() {
                 .arg("--background")
                 .build(),
         )
-        .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             snapshot,
             battery_history,
             clear_battery_history,
+            delete_dongle,
             preferences,
             app_version,
             save_preferences,
@@ -273,7 +297,7 @@ fn main() {
             let handle = app.handle().clone();
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let preferences = Preferences::load(&handle);
+            let preferences = Preferences::load(&handle)?;
             let history_dir = handle.path().app_data_dir()?.join("battery-history");
             let mut histories = BTreeMap::new();
             if !mock {
@@ -293,7 +317,7 @@ fn main() {
             }
             let monitor = Monitor::new(mock);
             app.manage(desktop::Tray::new(&handle, monitor.status, &preferences)?);
-            let (stop, receiver) = mpsc::channel();
+            let (commands, receiver) = mpsc::channel();
             let (tray, events) = mpsc::channel();
             app.manage(Shared {
                 snapshot: Mutex::new(Snapshot {
@@ -308,7 +332,7 @@ fn main() {
                 histories: Mutex::new(histories),
                 history_dir,
                 ports: Mutex::default(),
-                stop,
+                commands,
                 tray,
             });
             let tray_handle = handle.clone();
@@ -337,7 +361,7 @@ fn main() {
         }
         RunEvent::Exit => {
             let shared = app.state::<Shared>();
-            let _ = shared.stop.send(());
+            let _ = shared.commands.send(worker::Command::Exit);
             let _ = shared.tray.send(desktop::TrayEvent::Exit);
             for manager in shared.ports.lock().unwrap().managers.values() {
                 manager.stop();

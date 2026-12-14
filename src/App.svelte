@@ -5,6 +5,7 @@
   import Settings from './Settings.svelte';
   import BatteryChart from './BatteryChart.svelte';
   import { dongleName, translate, usbLabels } from './strings';
+  import { defaultProfile } from './types';
   import type {
     BatteryPoint, Page, Preferences, Snapshot, Status, ChartGroup, Profile, UpdateCheck,
   } from './types';
@@ -81,7 +82,7 @@
     if (!settings) return [];
     return ids.map((id, i) => {
       const status = devices[id];
-      const profile = settings!.profiles[id] ?? settings!;
+      const profile = settings!.profiles[id] ?? defaultProfile;
       const points = status?.mock ? mockBatteryHistory(batteryRange, status.sides) : batteryHistory[id] ?? [];
       const single = status?.sides[1].configured === false;
       const keys: ('left' | 'right')[] = single ? ['left'] : profile.swapSides ? ['right', 'left'] : ['left', 'right'];
@@ -113,6 +114,10 @@
   function apply(update: Snapshot) {
     if (update.revision <= revision) return;
     revision = update.revision;
+    if (settings?.pendingFirstProfile && update.first) {
+      settings.profiles[update.first] ??= settings.pendingFirstProfile;
+      delete settings.pendingFirstProfile;
+    }
     snapshot = update;
   }
 
@@ -270,13 +275,18 @@
       {settings}
       {startupUpdate}
       {startupUpdateError}
-      onSave={(saved) => settings = saved}
+      onSave={(saved, deleted) => {
+        settings = saved;
+        if (deleted && snapshot) {
+          snapshot.histories = snapshot.histories.filter(id => id !== deleted);
+          if (snapshot.first === deleted) snapshot.first = null;
+          batteryHistory = { ...batteryHistory, [deleted]: [] };
+        }
+      }}
+      connected={Object.keys(devices).filter(id => devices[id].usb === 'connected')}
       {ids}
     />
   {:else if snapshot}
-    {#if primary && !devices[primary]}
-      <p class="device-status">{dongleName(primary)} · {t('トレイの対象が未接続です', 'Tray dongle is offline')}</p>
-    {/if}
     {#each groups.filter(group => devices[group.id]) as group (group.id)}
     {@const status = devices[group.id]}
     {@const singleKeyboard = group.lines.length === 1}
