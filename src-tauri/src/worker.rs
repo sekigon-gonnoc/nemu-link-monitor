@@ -89,19 +89,21 @@ impl Connection {
         }
         if instant >= self.next_battery {
             for (index, side) in report.sides.iter().enumerate() {
+                let percent = if side.configured == Some(false) {
+                    None
+                } else if self.battery_samples[index] > 0 {
+                    self.battery_ready[index] = true;
+                    Some(
+                        ((self.battery_sum[index] + u32::from(self.battery_samples[index]) / 2)
+                            / u32::from(self.battery_samples[index])) as u8,
+                    )
+                } else {
+                    side.percent.or(self.battery[index].percent)
+                };
                 self.battery[index] = Battery {
                     configured: side.configured,
                     connected: side.connected,
-                    percent: if self.battery_samples[index] > 0 {
-                        self.battery_ready[index] = true;
-                        Some(
-                            ((self.battery_sum[index] + u32::from(self.battery_samples[index]) / 2)
-                                / u32::from(self.battery_samples[index]))
-                                as u8,
-                        )
-                    } else {
-                        side.percent
-                    },
+                    percent,
                 };
                 self.battery_sum[index] = 0;
                 self.battery_samples[index] = 0;
@@ -111,7 +113,7 @@ impl Connection {
             for (index, side) in report.sides.iter().enumerate() {
                 self.battery[index].configured = side.configured;
                 self.battery[index].connected = side.connected;
-                if side.connected != Some(true) {
+                if side.configured == Some(false) {
                     self.battery[index].percent = None;
                 }
             }
