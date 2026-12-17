@@ -71,6 +71,9 @@ impl Monitor {
             side.configured = configured;
             side.connected = connected;
             side.battery = percent;
+            if connected != Some(true) {
+                side.rssi = None;
+            }
             if configured == Some(false) {
                 *side = Side {
                     configured,
@@ -84,6 +87,7 @@ impl Monitor {
         self.status.usb = status;
         for side in &mut self.status.sides {
             side.connected = None;
+            side.rssi = None;
         }
         self.rssi(DiagnosticStatus::Waiting, [None; 2], now_ms())
     }
@@ -97,8 +101,12 @@ impl Monitor {
         self.status.diagnostics = status;
         let mut plotted = values;
         for (index, side) in self.status.sides.iter_mut().enumerate() {
-            if let Some(value) = values[index] {
-                side.rssi = Some(value);
+            if side.connected == Some(true) && side.configured != Some(false) {
+                if let Some(value) = values[index] {
+                    side.rssi = Some(value);
+                }
+            } else {
+                side.rssi = None;
             }
             // A dongle can return a cached value while the keyboard is asleep.
             if side.connected == Some(false) || side.configured == Some(false) {
@@ -198,7 +206,7 @@ mod tests {
         assert_eq!(monitor.history.len(), HISTORY_CAPACITY);
         let point = monitor.disconnected(UsbStatus::Disconnected).unwrap();
         assert_eq!(point.rssi, [None, None]);
-        assert_eq!(monitor.status.sides[0].rssi, Some(-55));
+        assert_eq!(monitor.status.sides[0].rssi, None);
         assert_eq!(monitor.status.sides[0].connected, None);
         assert!(monitor.disconnected(UsbStatus::Disconnected).is_none());
         monitor = Monitor::new(false);
