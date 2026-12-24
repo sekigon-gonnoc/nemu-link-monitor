@@ -2317,6 +2317,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tiny-skia",
+ "winreg",
 ]
 
 [[package]]

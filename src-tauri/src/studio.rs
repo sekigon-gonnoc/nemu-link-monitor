@@ -58,7 +58,26 @@ struct CoreInfo {
     device_info: Option<Vec<u8>>,
 }
 
-pub fn probe(link: &mut Link, id: u32) -> Result<(), DiagnosticStatus> {
+#[derive(Clone, PartialEq, Message)]
+struct DeviceInfo {
+    #[prost(bytes, tag = "2")]
+    serial: Vec<u8>,
+}
+
+fn matches_serial(info: &[u8], expected: &str) -> bool {
+    DeviceInfo::decode(info).is_ok_and(|device| {
+        !device.serial.is_empty()
+            && expected.eq_ignore_ascii_case(
+                &device
+                    .serial
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<String>(),
+            )
+    })
+}
+
+pub fn probe(link: &mut Link, id: u32, expected: Option<&str>) -> Result<(), DiagnosticStatus> {
     // Studio get_device_info is available even if the firmware is locked.
     let reply = link.exchange(
         Request {
@@ -69,7 +88,14 @@ pub fn probe(link: &mut Link, id: u32) -> Result<(), DiagnosticStatus> {
         |_| {},
     )?;
     if let Some(reply::Body::Core(data)) = reply.body {
-        if CoreInfo::decode(data.as_slice()).is_ok_and(|core| core.device_info.is_some()) {
+        if let Some(info) = CoreInfo::decode(data.as_slice())
+            .ok()
+            .and_then(|core| core.device_info)
+        {
+            // A usbser device number can be reassigned during hotplug.
+            if expected.is_some_and(|serial| !matches_serial(&info, serial)) {
+                return Err(DiagnosticStatus::NoPort);
+            }
             return Ok(());
         }
     }
@@ -173,6 +199,14 @@ fn rssi_value(value: i16) -> Result<Option<i16>, DiagnosticStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_port_requires_matching_device_id() {
+        let info = [0x0a, 0, 0x12, 3, 0, 0xab, 0x45];
+        assert!(matches_serial(&info, "00ab45"));
+        assert!(!matches_serial(&info, "00AB46"));
+        assert!(!matches_serial(&[], ""));
+    }
 
     #[test]
     fn rssi_response_distinguishes_cached_dbm_missing_and_wrong_sequence() {

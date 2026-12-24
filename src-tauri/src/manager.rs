@@ -316,14 +316,18 @@ impl Manager {
         let target = self.target.as_ref().ok_or(DiagnosticStatus::NoPort)?;
         let mut status = DiagnosticStatus::NoPort;
         for path in Link::candidates(target, VID, PID)? {
-            let mut candidate = match Link::open(&path) {
+            let (mut candidate, direct) = match Link::open_candidate(&path) {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     status = error;
                     continue;
                 }
             };
-            match probe(&mut candidate, allocate_id(&mut self.next_wire_id)) {
+            match probe(
+                &mut candidate,
+                allocate_id(&mut self.next_wire_id),
+                direct.then_some(target.serial.as_str()),
+            ) {
                 Ok(()) => {
                     self.link = Some(candidate);
                     return Ok(());

@@ -4,7 +4,7 @@
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Settings from './Settings.svelte';
   import BatteryChart from './BatteryChart.svelte';
-  import { dongleName, translate, usbLabels } from './strings';
+  import { diagnosticLabels, dongleName, translate, usbLabels } from './strings';
   import { defaultProfile } from './types';
   import type {
     BatteryPoint, Page, Preferences, Snapshot, Status, ChartGroup, Profile, UpdateCheck,
@@ -306,6 +306,17 @@
     {#if status.usb === 'connected' && !status.batterySupported}
       <p class="muted">{t('このファームウェアでは残量と接続状態を取得できません。', 'Battery and keyboard connection status are unavailable on this firmware.')}</p>
     {/if}
+    {#if status.usb === 'connected' && visibleSides.some(side => side.connected && side.rssi === null)}
+      <p class="muted">
+        {#if group.id.startsWith('HID-') && status.diagnostics !== 'disabled'}
+          {t('RSSIの取得には固有のUSBシリアル番号が必要です', 'A unique USB serial number is required for RSSI')}
+        {:else if status.diagnostics === 'available'}
+          {t('Studio診断に接続済みですが、RSSIの測定値がありません', 'Studio connected, but no RSSI reading is available')}
+        {:else}
+          {t(...diagnosticLabels[status.diagnostics])}
+        {/if}
+      </p>
+    {/if}
     <div class="keyboards">
       {#each visibleSides as side, index (index)}
         {@const key = group.lines[index].label}
@@ -334,12 +345,16 @@
               {/if}
             </div>
             <span class="signal" role="img" aria-label={rssiLabel(side.rssi)} title={rssiLabel(side.rssi)}>
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path class:active={signalStrength >= 3} d="M1.2 7.2a10 10 0 0 1 13.6 0" />
-                <path class:active={signalStrength >= 2} d="M3.2 9.2a7 7 0 0 1 9.6 0" />
-                <path class:active={signalStrength >= 1} d="M5.2 11.2a4 4 0 0 1 5.6 0" />
-                <circle class:active={signalStrength > 0} cx="8" cy="14" r="1" />
-              </svg>
+              {#if side.rssi === null}
+                <span class="no-reading">—</span>
+              {:else}
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path class:active={signalStrength >= 3} d="M1.2 7.2a10 10 0 0 1 13.6 0" />
+                  <path class:active={signalStrength >= 2} d="M3.2 9.2a7 7 0 0 1 9.6 0" />
+                  <path class:active={signalStrength >= 1} d="M5.2 11.2a4 4 0 0 1 5.6 0" />
+                  <circle class:active={signalStrength > 0} cx="8" cy="14" r="1" />
+                </svg>
+              {/if}
             </span>
           </div>
           <div class="meter" aria-label={side.battery === null ? undefined : t('バッテリー残量', 'Battery level')} aria-valuenow={side.battery ?? undefined} role={side.battery === null ? undefined : 'meter'} class:low>

@@ -107,7 +107,18 @@ impl Link {
             .collect())
     }
 
-    pub fn open(name: &str) -> Result<Self, DiagnosticStatus> {
+    pub fn open_candidate(name: &str) -> Result<(Self, bool), DiagnosticStatus> {
+        match Self::open(name) {
+            #[cfg(windows)]
+            Err(DiagnosticStatus::NoPort) => {
+                let path = usb_serial_path(name).ok_or(DiagnosticStatus::NoPort)?;
+                Self::open(&path).map(|link| (link, true))
+            }
+            result => result.map(|link| (link, false)),
+        }
+    }
+
+    fn open(name: &str) -> Result<Self, DiagnosticStatus> {
         let port = serialport::new(name, 115_200)
             .timeout(Duration::from_millis(45))
             .dtr_on_open(true)
@@ -195,6 +206,31 @@ impl Link {
         }
         Err(DiagnosticStatus::TimedOut)
     }
+}
+
+// Windows may list a present USB CDC port without creating its COM alias.
+// Only use the unique usbser mapping for an already serial-matched port.
+#[cfg(windows)]
+fn usb_serial_path(name: &str) -> Option<String> {
+    use winreg::{enums::HKEY_LOCAL_MACHINE, types::FromRegValue, RegKey};
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"HARDWARE\DEVICEMAP\SERIALCOMM")
+        .ok()?;
+    let mut found = None;
+    for entry in key.enum_values() {
+        let (path, value) = entry.ok()?;
+        if String::from_reg_value(&value)
+            .ok()?
+            .eq_ignore_ascii_case(name)
+        {
+            let suffix = path.strip_prefix(r"\Device\USBSER")?;
+            if found.is_some() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            found = Some(format!(r"\\?\GLOBALROOT{path}"));
+        }
+    }
+    found
 }
 
 fn accepts_port(target: &Target, serial: Option<&str>, name: &str) -> bool {

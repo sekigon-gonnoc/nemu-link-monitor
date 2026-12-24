@@ -24,6 +24,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 hidapi = { version = "2.6", default-features = false, features = ["linux-static-hidraw"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.56"
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
